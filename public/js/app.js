@@ -1,0 +1,204 @@
+/* global io */
+import { cardEl, fmt } from './cards.js';
+import { createTableView } from './table-view.js';
+import { createAdmin } from './admin.js';
+import { toast } from './fx.js';
+import { sfx, unlock, isMuted, setMuted } from './sound.js';
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } },
+  del: (k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } },
+};
+
+let socket = null;
+let me = null;
+let view = null;
+let leaderboard = [];
+const log = [];
+
+// ---------- helpers ----------
+function send(event, payload = {}) {
+  return new Promise((resolve) => {
+    if (!socket?.connected) { toast('Not connected — reconnecting…', 'err'); return resolve({ ok: false }); }
+    socket.timeout(8000).emit(event, payload, (err, res) => {
+      const r = err ? { ok: false, error: 'No reply from the server' } : res;
+      if (!r.ok && r.error) toast(r.error, 'err');
+      resolve(r);
+    });
+  });
+}
+
+const table = createTableView({ send, getMe: () => me });
+const admin = createAdmin({ send, getMe: () => me });
+
+// ---------- login ----------
+let registering = false;
+function showLogin() {
+  $('game-view').hidden = true;
+  $('login-view').hidden = false;
+  const fan = document.querySelector('.login-fan');
+  if (!fan.childElementCount) {
+    [{ r: 14, s: 'S' }, { r: 13, s: 'H' }, { r: 12, s: 'D' }, { r: 11, s: 'C' }, { r: 10, s: 'S' }].forEach((c, i) => {
+      const el = cardEl('lg', c);
+      el.style.transform = `translateX(-50%) rotate(${(i - 2) * 14}deg)`;
+      fan.appendChild(el);
+    });
+  }
+  // Don't pop the on-screen keyboard on phones before the user taps a field.
+  if (matchMedia('(hover: hover)').matches) $('login-name').focus();
+}
+
+$('login-toggle').addEventListener('click', () => {
+  registering = !registering;
+  $('login-submit').textContent = registering ? 'Create account & sit down' : 'Enter the table';
+  $('login-toggle').textContent = registering ? 'Already have an account? Log in' : 'New here? Create an account';
+  $('login-error').textContent = '';
+});
+
+$('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  unlock();
+  const body = { username: $('login-name').value.trim(), pin: $('login-pin').value };
+  $('login-error').textContent = '';
+  try {
+    const r = await fetch(registering ? '/api/register' : '/api/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const data = await r.json();
+    if (!r.ok) { $('login-error').textContent = data.error || 'Something went wrong'; return; }
+    store.set('tp-token', data.token);
+    $('login-pin').value = '';
+    connect(data.token);
+  } catch {
+    $('login-error').textContent = 'Cannot reach the game server';
+  }
+});
+
+// ---------- game connection ----------
+function connect(token) {
+  socket?.disconnect();
+  socket = io({ auth: { token } });
+  socket.on('connect', () => {
+    $('login-view').hidden = true;
+    $('game-view').hidden = false;
+    table.layout();
+  });
+  socket.on('connect_error', (err) => {
+    if (err.message === 'unauthorized') {
+      store.del('tp-token');
+      socket.disconnect();
+      showLogin();
+    }
+  });
+  socket.on('disconnect', (reason) => {
+    if (reason !== 'io client disconnect') toast('Connection lost — reconnecting…', 'err');
+  });
+  socket.on('state', (v) => {
+    view = v;
+    table.render(v);
+    updateMenu();
+  });
+  socket.on('event', (e) => {
+    table.onEvent(e);
+    addLog(e);
+  });
+  socket.on('me', (m) => {
+    if (!m) return;
+    me = m;
+    $('my-balance').querySelector('b').textContent = fmt(m.chips);
+    $('btn-admin').hidden = !m.isAdmin;
+    $('menu-who').textContent = m.username;
+    if (m.isAdmin && location.pathname === '/admin' && !admin.isOpen()) admin.open();
+    renderBoard();
+  });
+  socket.on('leaderboard', (lb) => {
+    leaderboard = lb;
+    renderBoard();
+    if (admin.isOpen()) admin.refresh();
+  });
+  socket.on('toast', (t) => { toast(t.text); sfx.chips(); });
+}
+
+// ---------- leaderboard & log ----------
+function renderBoard() {
+  const ol = $('board');
+  ol.innerHTML = '';
+  leaderboard.forEach((r, i) => {
+    const li = document.createElement('li');
+    if (me && r.id === me.id) li.className = 'me';
+    li.innerHTML = `<div class="rank">${i < 3 ? ['🥇', '🥈', '🥉'][i] : i + 1}</div>
+      <div class="who"><b><span class="dot ${r.online ? 'on' : ''}"></span><span class="nm"></span></b>
+      <small>${r.handsWon} won · ${r.handsPlayed} played · best pot ${fmt(r.biggestPot)}</small></div>
+      <div class="amt">${fmt(r.chips)}</div>`;
+    li.querySelector('.nm').textContent = r.username;
+    ol.appendChild(li);
+  });
+}
+
+function addLog(e) {
+  const name = (seat) => view?.seats[seat]?.name ?? '?';
+  let html = null;
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  if (e.type === 'win') {
+    const who = e.winners.map((w) => `<b>${esc(w.name)}</b>`).join(' & ');
+    html = `${who} won <b>${fmt(e.pot)}</b>${e.handName ? ` with ${esc(e.handName)}` : ' (everyone else packed)'}`;
+  } else if (e.type === 'sideshowResult' && e.outcome === 'accepted') {
+    html = `Side-show ${esc(name(e.from))} vs ${esc(name(e.to))}: <b>${esc(name(e.loser))}</b> packed`;
+  } else if (e.type === 'handStart') {
+    html = `Hand #${e.number} — boot ${fmt(e.boot)}`;
+  }
+  if (!html) return;
+  log.unshift({ html, win: e.type === 'win' });
+  log.length = Math.min(log.length, 40);
+  $('log').innerHTML = log.map((l) => `<li class="${l.win ? 'win' : ''}">${l.html}</li>`).join('');
+}
+
+// ---------- top bar ----------
+function updateMenu() {
+  const seat = view?.me.seat;
+  const s = seat != null ? view.seats[seat] : null;
+  $('m-stand').hidden = !s;
+  $('m-sitout').hidden = !s;
+  if (s) $('m-sitout').textContent = s.sittingOut ? "I'm back — deal me in" : 'Sit out next hands';
+}
+
+const drawer = $('drawer');
+$('btn-board').addEventListener('click', () => drawer.classList.toggle('open'));
+$('drawer-close').addEventListener('click', () => drawer.classList.remove('open'));
+document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('active', x === t));
+  $('tab-board').hidden = t.dataset.tab !== 'board';
+  $('tab-log').hidden = t.dataset.tab !== 'log';
+}));
+$('btn-admin').addEventListener('click', () => admin.open());
+
+const soundBtn = $('btn-sound');
+const paintSound = () => { soundBtn.textContent = isMuted() ? '🔇' : '🔊'; };
+paintSound();
+soundBtn.addEventListener('click', () => { setMuted(!isMuted()); paintSound(); unlock(); sfx.chip(); });
+
+const menuPop = $('menu-pop');
+$('btn-menu').addEventListener('click', (e) => { e.stopPropagation(); menuPop.hidden = !menuPop.hidden; });
+document.addEventListener('click', () => { menuPop.hidden = true; });
+$('m-sitout').addEventListener('click', () => {
+  const s = view?.seats[view.me.seat];
+  send('sitOut', { value: !s?.sittingOut });
+});
+$('m-stand').addEventListener('click', () => send('stand'));
+$('m-logout').addEventListener('click', async () => {
+  const token = store.get('tp-token');
+  store.del('tp-token');
+  socket?.disconnect();
+  socket = null;
+  try { await fetch('/api/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token }) }); } catch { /* ignore */ }
+  showLogin();
+});
+
+document.addEventListener('pointerdown', unlock, { once: false, passive: true });
+
+// ---------- boot ----------
+const saved = store.get('tp-token');
+if (saved) connect(saved);
+else showLogin();

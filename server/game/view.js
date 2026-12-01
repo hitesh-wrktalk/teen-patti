@@ -1,0 +1,85 @@
+import { MAX_SEATS } from './table.js';
+
+const remaining = (at, now) => (at ? Math.max(0, at - now) : null);
+
+/** Per-user projection of the table. Other players' cards only appear when the rules allow it. */
+export function buildView(table, userId) {
+  const now = table.clock.now();
+  const h = table.hand;
+  const inResult = table.phase === 'result';
+  const mySeat = userId == null ? null : table.seatOf(userId);
+  const privateFor = (h && userId != null && h.privateReveals[userId]) || {};
+  const publicReveals = (inResult && table.lastResult?.reveals) || {};
+
+  // The hand's record for seat i, only if the person sitting there now is the one who played it.
+  const playerAt = (i) => {
+    const p = h?.players[i];
+    return p && table.seats[i] && p.userId === table.seats[i].userId ? p : null;
+  };
+
+  const visibleCards = (i) => {
+    const p = playerAt(i);
+    if (!p) return null;
+    if (publicReveals[i]) return publicReveals[i];
+    if (i === mySeat && p.seen) return p.cards;
+    if (privateFor[i]) return privateFor[i];
+    return null;
+  };
+
+  const seats = [];
+  for (let i = 0; i < MAX_SEATS; i++) {
+    const s = table.seats[i];
+    if (!s) { seats.push(null); continue; }
+    const p = playerAt(i);
+    seats.push({
+      index: i,
+      userId: s.userId,
+      name: s.name,
+      chips: s.chips,
+      sittingOut: s.sittingOut,
+      connected: s.connected,
+      leaving: s.leaving,
+      inHand: !!p,
+      packed: !!p?.packed,
+      seen: !!p?.seen,
+      contributed: p?.contributed ?? 0,
+      cardCount: p ? p.cards.length : 0,
+      cards: visibleCards(i),
+      isDealer: h ? h.dealer === i : table.lastDealer === i,
+    });
+  }
+
+  const myPlayer = mySeat !== null ? playerAt(mySeat) : null;
+  const ss = h?.sideshow;
+  return {
+    phase: table.phase,
+    handNumber: h?.number ?? table.handNumber,
+    countdownEndsIn: remaining(table.countdownEndsAt, now),
+    resultEndsIn: remaining(table.resultEndsAt, now),
+    settings: { ...table.settings },
+    pot: h?.pot ?? 0,
+    stake: h?.stake ?? table.settings.boot,
+    stakeCap: h?.stakeCap ?? null,
+    potLimit: h?.potLimit ?? null,
+    dealer: h?.dealer ?? null,
+    turnSeat: table.phase === 'playing' ? h.turn : null,
+    turnEndsIn: table.phase === 'playing' ? remaining(h.turnEndsAt, now) : null,
+    turnMs: h?.turnMs ?? table.settings.turnSeconds * 1000,
+    seq: h?.seq ?? 0,
+    sideshow: ss ? { from: ss.from, to: ss.to, endsIn: remaining(ss.endsAt, now) } : null,
+    seats,
+    lastResult: inResult ? table.lastResult : null,
+    me: {
+      userId,
+      seat: mySeat,
+      inHand: !!myPlayer,
+      seen: !!myPlayer?.seen,
+      packed: !!myPlayer?.packed,
+      cards: mySeat !== null ? visibleCards(mySeat) : null,
+      actions: table.actionsFor(userId),
+      sideshowPrompt: ss && ss.to === mySeat && mySeat !== null
+        ? { fromSeat: ss.from, fromName: table.seats[ss.from]?.name, endsIn: remaining(ss.endsAt, now) }
+        : null,
+    },
+  };
+}

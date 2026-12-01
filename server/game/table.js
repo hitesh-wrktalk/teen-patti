@@ -1,0 +1,508 @@
+import { EventEmitter } from 'node:events';
+import { createDeck, shuffle } from './deck.js';
+import { compareHands, evaluate } from './evaluate.js';
+
+export const MAX_SEATS = 10;
+export const COUNTDOWN_MS = 5000;
+export const RESULT_MS = 6000;
+export const SIDESHOW_MS = 15000;
+const MISSES_TO_SIT_OUT = 2;
+
+export const realClock = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (id) => clearTimeout(id),
+};
+
+class GameError extends Error {}
+const fail = (msg) => { throw new GameError(msg); };
+
+/**
+ * Authoritative Teen Patti table. Pure game logic: no sockets, no DB.
+ * Emits 'event' (animation cues), 'change' (state changed), 'handEnd' (persist deltas).
+ */
+export class Table extends EventEmitter {
+  constructor({ settings, clock = realClock, deckFn = () => shuffle(createDeck()), handNumber = 0, timing = {} }) {
+    super();
+    this.timing = { countdown: COUNTDOWN_MS, result: RESULT_MS, sideshow: SIDESHOW_MS, ...timing };
+    this.settings = { ...settings };
+    this.clock = clock;
+    this.deckFn = deckFn;
+    this.handNumber = handNumber;
+    this.seats = Array(MAX_SEATS).fill(null);
+    this.phase = 'waiting'; // waiting | countdown | playing | result
+    this.hand = null;
+    this.lastResult = null;
+    this.lastDealer = null;
+    this.countdownEndsAt = null;
+    this.resultEndsAt = null;
+    this.timer = null; // countdown / result timer
+    this.turnTimer = null;
+  }
+
+  // ---------- seating ----------
+
+  seatOf(userId) {
+    const i = this.seats.findIndex((s) => s && s.userId === userId);
+    return i === -1 ? null : i;
+  }
+
+  sit(userId, name, chips, seatIndex) {
+    if (this.seatOf(userId) !== null) fail('You are already seated');
+    let idx = seatIndex;
+    if (idx === undefined || idx === null) idx = this.seats.findIndex((s) => s === null);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_SEATS) fail('No free seat');
+    if (this.seats[idx]) fail('That seat is taken');
+    this.seats[idx] = { userId, name, chips, sittingOut: false, connected: true, missed: 0, leaving: false };
+    this._maybeCountdown();
+    this._changed();
+    return idx;
+  }
+
+  stand(userId) {
+    const idx = this.seatOf(userId);
+    if (idx === null) return;
+    const p = this.hand?.players[idx];
+    if (this.phase === 'playing' && p) {
+      this.seats[idx].leaving = true;
+      if (!p.packed) this._forcePack(idx, 'left');
+      this._changed();
+      return;
+    }
+    this.seats[idx] = null;
+    this._changed();
+  }
+
+  setSittingOut(userId, value) {
+    const idx = this.seatOf(userId);
+    if (idx === null) fail('You are not seated');
+    this.seats[idx].sittingOut = !!value;
+    if (!value) this.seats[idx].missed = 0;
+    this._maybeCountdown();
+    this._changed();
+  }
+
+  setConnected(userId, value) {
+    const idx = this.seatOf(userId);
+    if (idx === null) return;
+    this.seats[idx].connected = !!value;
+    this._changed();
+  }
+
+  setName(userId, name) {
+    const idx = this.seatOf(userId);
+    if (idx !== null) this.seats[idx].name = name;
+  }
+
+  /** Admin top-up for a seated player. Affects balance only, never the pot. */
+  addChips(userId, amount) {
+    const idx = this.seatOf(userId);
+    if (idx === null) return false;
+    this.seats[idx].chips += amount;
+    this._maybeCountdown();
+    this._changed();
+    return true;
+  }
+
+  updateSettings(settings) {
+    this.settings = { ...this.settings, ...settings };
+    this._maybeCountdown();
+    this._changed();
+  }
+
+  // ---------- hand lifecycle ----------
+
+  _eligibleSeats() {
+    const out = [];
+    for (let i = 0; i < MAX_SEATS; i++) {
+      const s = this.seats[i];
+      if (s && !s.sittingOut && !s.leaving && s.chips >= this.settings.boot) out.push(i);
+    }
+    return out;
+  }
+
+  _maybeCountdown() {
+    if (this.phase === 'waiting' && this._eligibleSeats().length >= 2) {
+      this.phase = 'countdown';
+      this.countdownEndsAt = this.clock.now() + this.timing.countdown;
+      this.timer = this.clock.setTimeout(() => this._startHand(), this.timing.countdown);
+    }
+  }
+
+  /** Next seat clockwise after `from` among `seats` (sorted ascending). */
+  _nextIn(seats, from) {
+    for (let k = 1; k <= MAX_SEATS; k++) {
+      const i = (from + k) % MAX_SEATS;
+      if (seats.includes(i)) return i;
+    }
+    return null;
+  }
+
+  _startHand() {
+    this.timer = null;
+    this.countdownEndsAt = null;
+    const eligible = this._eligibleSeats();
+    if (eligible.length < 2) {
+      this.phase = 'waiting';
+      this._changed();
+      return;
+    }
+    const { boot, chaalLimitX, potLimitX, turnSeconds } = this.settings;
+    const dealer = this.lastDealer === null ? eligible[0] : this._nextIn(eligible, this.lastDealer);
+    this.lastDealer = dealer;
+    this.handNumber += 1;
+    const deck = this.deckFn();
+    const order = [];
+    for (let i = this._nextIn(eligible, dealer); order.length < eligible.length; i = this._nextIn(eligible, i)) order.push(i);
+    const players = {};
+    for (const i of order) {
+      this.seats[i].chips -= boot;
+      players[i] = { userId: this.seats[i].userId, cards: [], seen: false, packed: false, contributed: boot };
+    }
+    for (let r = 0; r < 3; r++) for (const i of order) players[i].cards.push(deck.shift());
+    this.hand = {
+      number: this.handNumber,
+      dealer,
+      boot,
+      stake: boot,
+      stakeCap: boot * chaalLimitX,
+      potLimit: boot * potLimitX,
+      turnMs: turnSeconds * 1000,
+      pot: boot * order.length,
+      order,
+      players,
+      turn: order[0],
+      seq: 1,
+      turnEndsAt: null,
+      sideshow: null,
+      privateReveals: {},
+      log: [],
+    };
+    this.phase = 'playing';
+    this._emit({ type: 'handStart', number: this.handNumber, dealer, boot });
+    this._emit({ type: 'deal', order });
+    this._startTurnTimer();
+    this._changed();
+  }
+
+  _startTurnTimer() {
+    const h = this.hand;
+    if (this.turnTimer) this.clock.clearTimeout(this.turnTimer);
+    h.turnEndsAt = this.clock.now() + h.turnMs;
+    const turnId = (h.turnId = (h.turnId ?? 0) + 1); // seq also changes on "see", so it can't identify the turn
+    this.turnTimer = this.clock.setTimeout(() => {
+      if (this.hand === h && h.turnId === turnId && !h.sideshow && this.phase === 'playing') {
+        this.seats[h.turn].missed += 1;
+        this._forcePack(h.turn, 'timeout');
+        this._changed();
+      }
+    }, h.turnMs);
+  }
+
+  _clearTurnTimer() {
+    if (this.turnTimer) this.clock.clearTimeout(this.turnTimer);
+    this.turnTimer = null;
+    if (this.hand) this.hand.turnEndsAt = null;
+  }
+
+  _active() {
+    return this.hand.order.filter((i) => !this.hand.players[i].packed);
+  }
+
+  _advanceTurn(fromSeat) {
+    const h = this.hand;
+    h.turn = this._nextIn(this._active(), fromSeat);
+    h.seq += 1;
+    this._emit({ type: 'turn', seat: h.turn });
+    this._startTurnTimer();
+  }
+
+  _pack(seat, why) {
+    const h = this.hand;
+    h.players[seat].packed = true;
+    h.log.push({ seat, action: 'pack', why });
+    this._emit({ type: 'pack', seat, why });
+  }
+
+  /** Pack outside the normal action path (timeout, leaving). */
+  _forcePack(seat, why) {
+    const h = this.hand;
+    if (h.sideshow?.to === seat) this._resolveSideshow(false, 'denied'); // target gone: treat as deny, turn moves on
+    else if (h.sideshow?.from === seat) this._resolveSideshow(false, 'cancelled'); // requester gone: their pack advances
+    if (this.phase !== 'playing') return;
+    const wasTurn = h.turn === seat;
+    this._pack(seat, why);
+    if (this._checkLastStanding()) return;
+    if (wasTurn) this._advanceTurn(seat);
+  }
+
+  _checkLastStanding() {
+    const active = this._active();
+    if (active.length === 1) {
+      this._finish([active[0]], 'fold', null);
+      return true;
+    }
+    return false;
+  }
+
+  _bet(seat, amount, kind) {
+    const h = this.hand;
+    this.seats[seat].chips -= amount;
+    h.players[seat].contributed += amount;
+    h.pot += amount;
+    h.log.push({ seat, action: kind, amount });
+    this._emit({ type: 'bet', seat, amount, kind, pot: h.pot, stake: h.stake });
+  }
+
+  /** Winners: seats; pot split evenly, remainder to first winner clockwise from dealer. */
+  _finish(winnerSeats, reason, handName, reveals = {}) {
+    if (this.phase !== 'playing') return; // a hand settles exactly once
+    const h = this.hand;
+    this._clearTurnTimer();
+    if (h.sideshowTimer) this.clock.clearTimeout(h.sideshowTimer);
+    const ordered = [...winnerSeats].sort((a, b) => ((a - h.dealer - 1 + MAX_SEATS) % MAX_SEATS) - ((b - h.dealer - 1 + MAX_SEATS) % MAX_SEATS));
+    const share = Math.floor(h.pot / ordered.length);
+    let rem = h.pot - share * ordered.length;
+    const winners = ordered.map((seat) => {
+      const amount = share + (rem > 0 ? 1 : 0);
+      if (rem > 0) rem -= 1;
+      this.seats[seat].chips += amount;
+      return { seat, userId: h.players[seat].userId, name: this.seats[seat].name, amount };
+    });
+    const won = Object.fromEntries(winners.map((w) => [w.seat, w.amount]));
+    const deltas = {};
+    const stats = {};
+    for (const i of h.order) {
+      const p = h.players[i];
+      deltas[p.userId] = (won[i] ?? 0) - p.contributed;
+      stats[p.userId] = { won: i in won };
+    }
+    this.lastResult = { handNumber: h.number, reason, handName, winners, reveals, pot: h.pot };
+    this.phase = 'result';
+    this.resultEndsAt = this.clock.now() + this.timing.result;
+    this._emit({ type: 'win', winners, reason, handName, reveals, pot: h.pot });
+    this.emit('handEnd', {
+      handNumber: h.number,
+      deltas,
+      stats,
+      pot: h.pot,
+      winnerIds: winners.map((w) => w.userId),
+      summary: { reason, handName, log: h.log, winners: winners.map(({ userId, amount }) => ({ userId, amount })) },
+    });
+    this.timer = this.clock.setTimeout(() => this._afterResult(), this.timing.result);
+  }
+
+  _afterResult() {
+    this.timer = null;
+    this.resultEndsAt = null;
+    for (let i = 0; i < MAX_SEATS; i++) {
+      const s = this.seats[i];
+      if (!s) continue;
+      if (s.leaving) { this.seats[i] = null; continue; }
+      if (s.missed >= MISSES_TO_SIT_OUT) { s.sittingOut = true; s.missed = 0; }
+    }
+    this.hand = null;
+    this.phase = 'waiting';
+    this._maybeCountdown();
+    this._changed();
+  }
+
+  _showdown(seats, reason) {
+    const h = this.hand;
+    const reveals = Object.fromEntries(seats.map((s) => [s, h.players[s].cards]));
+    let best = [seats[0]];
+    for (const s of seats.slice(1)) {
+      const c = compareHands(h.players[s].cards, h.players[best[0]].cards);
+      if (c > 0) best = [s];
+      else if (c === 0) best.push(s);
+    }
+    return { best, reveals };
+  }
+
+  _checkPotLimit() {
+    const h = this.hand;
+    if (h.pot < h.potLimit) return false;
+    const { best, reveals } = this._showdown(this._active(), 'potlimit');
+    this._finish(best, 'potlimit', evaluate(h.players[best[0]].cards).name, reveals);
+    return true;
+  }
+
+  // ---------- actions ----------
+
+  _chaalAmount(seat) {
+    const h = this.hand;
+    return h.players[seat].seen ? 2 * h.stake : h.stake;
+  }
+
+  _prevActive(seat) {
+    const active = this._active();
+    for (let k = 1; k <= MAX_SEATS; k++) {
+      const i = (seat - k + MAX_SEATS) % MAX_SEATS;
+      if (active.includes(i)) return i;
+    }
+    return null;
+  }
+
+  /** What this user may do right now (amounts or null). */
+  actionsFor(userId) {
+    const none = { see: false, pack: false, chaal: null, raise: null, sideshow: null, show: null, sideshowReply: false };
+    const h = this.hand;
+    const seat = this.seatOf(userId);
+    if (this.phase !== 'playing' || seat === null || !h.players[seat] || h.players[seat].packed) return none;
+    const p = h.players[seat];
+    const chips = this.seats[seat].chips;
+    const out = { ...none, see: !p.seen };
+    if (h.sideshow) {
+      out.sideshowReply = h.sideshow.to === seat;
+      return out;
+    }
+    if (h.turn !== seat) return out;
+    const activeCount = this._active().length;
+    const chaal = this._chaalAmount(seat);
+    out.pack = true;
+    if (chips >= chaal) out.chaal = chaal;
+    if (h.stake * 2 <= h.stakeCap && chips >= chaal * 2) out.raise = chaal * 2;
+    if (activeCount === 2 && chips >= chaal) out.show = chaal;
+    if (activeCount >= 3 && p.seen && chips >= chaal && h.players[this._prevActive(seat)].seen) out.sideshow = chaal;
+    return out;
+  }
+
+  act(userId, { type, seq, accept } = {}) {
+    if (this.phase !== 'playing') fail('No hand in progress');
+    const h = this.hand;
+    const seat = this.seatOf(userId);
+    const p = seat === null ? null : h.players[seat];
+    if (!p) fail('You are not in this hand');
+    if (p.packed) fail('You have packed');
+
+    if (type === 'see') {
+      if (p.seen) return;
+      p.seen = true;
+      if (h.turn === seat && !h.sideshow) h.seq += 1;
+      this._emit({ type: 'see', seat });
+      this._changed();
+      return;
+    }
+
+    if (type === 'sideshowReply') {
+      if (!h.sideshow || h.sideshow.to !== seat) fail('No side-show request for you');
+      this.seats[seat].missed = 0;
+      this._resolveSideshow(!!accept, accept ? 'accepted' : 'denied');
+      this._changed();
+      return;
+    }
+
+    if (h.turn !== seat) fail('Not your turn');
+    if (h.sideshow) fail('Waiting for the side-show reply');
+    if (seq !== h.seq) fail('That action is stale — the table moved on');
+
+    const activeCount = this._active().length;
+    const chips = this.seats[seat].chips;
+    const chaal = this._chaalAmount(seat);
+
+    switch (type) {
+      case 'pack':
+        this._pack(seat, 'pack');
+        break;
+      case 'chaal':
+        if (chips < chaal) fail('Not enough chips');
+        this._bet(seat, chaal, 'chaal');
+        break;
+      case 'raise': {
+        if (h.stake * 2 > h.stakeCap) fail('Chaal limit reached — cannot raise');
+        if (chips < chaal * 2) fail('Not enough chips');
+        h.stake *= 2;
+        this._bet(seat, chaal * 2, 'raise');
+        break;
+      }
+      case 'show': {
+        if (activeCount !== 2) fail('Show is only allowed when two players remain');
+        if (chips < chaal) fail('Not enough chips');
+        this._bet(seat, chaal, 'show');
+        this.seats[seat].missed = 0;
+        const other = this._active().find((i) => i !== seat);
+        const c = compareHands(h.players[seat].cards, h.players[other].cards);
+        const winner = c > 0 ? seat : other; // tie → requester loses
+        const reveals = { [seat]: h.players[seat].cards, [other]: h.players[other].cards };
+        this._emit({ type: 'show', from: seat, to: other });
+        this._finish([winner], 'show', evaluate(h.players[winner].cards).name, reveals);
+        this._changed();
+        return;
+      }
+      case 'sideshow': {
+        if (activeCount < 3) fail('Side-show needs 3 or more players in the hand');
+        const target = this._prevActive(seat);
+        if (!p.seen || !h.players[target].seen) fail('Side-show needs both players to have seen their cards');
+        if (chips < chaal) fail('Not enough chips');
+        this._bet(seat, chaal, 'sideshow');
+        this.seats[seat].missed = 0;
+        if (this._checkPotLimit()) { // the bet itself hit the pot limit: showdown instead of a side-show
+          this._changed();
+          return;
+        }
+        this._clearTurnTimer();
+        const endsAt = this.clock.now() + this.timing.sideshow;
+        h.sideshow = { from: seat, to: target, endsAt };
+        h.seq += 1;
+        h.sideshowTimer = this.clock.setTimeout(() => {
+          if (this.hand === h && h.sideshow) {
+            this._resolveSideshow(false, 'timeout');
+            this._changed();
+          }
+        }, this.timing.sideshow);
+        this._emit({ type: 'sideshowRequest', from: seat, to: target });
+        this._changed();
+        return;
+      }
+      default:
+        fail('Unknown action');
+    }
+
+    this.seats[seat].missed = 0;
+    if (this._checkLastStanding() || this._checkPotLimit()) {
+      this._changed();
+      return;
+    }
+    this._advanceTurn(seat);
+    this._changed();
+  }
+
+  _resolveSideshow(accepted, outcome) {
+    const h = this.hand;
+    const { from, to } = h.sideshow;
+    if (h.sideshowTimer) this.clock.clearTimeout(h.sideshowTimer);
+    h.sideshowTimer = null;
+    h.sideshow = null;
+    let loser = null;
+    if (accepted) {
+      const fromUser = h.players[from].userId;
+      const toUser = h.players[to].userId;
+      (h.privateReveals[fromUser] ??= {})[to] = h.players[to].cards;
+      (h.privateReveals[toUser] ??= {})[from] = h.players[from].cards;
+      loser = compareHands(h.players[from].cards, h.players[to].cards) > 0 ? to : from; // tie → requester
+      this._emit({ type: 'sideshowResult', from, to, outcome, loser });
+      this._pack(loser, 'sideshow');
+    } else {
+      this._emit({ type: 'sideshowResult', from, to, outcome, loser: null });
+    }
+    if (outcome === 'cancelled') return;
+    if (this._checkLastStanding() || this._checkPotLimit()) return;
+    h.turn = from;
+    this._advanceTurn(from);
+  }
+
+  // ---------- plumbing ----------
+
+  _emit(e) { this.emit('event', e); }
+
+  _changed() { this.emit('change'); }
+
+  destroy() {
+    if (this.timer) this.clock.clearTimeout(this.timer);
+    this._clearTurnTimer();
+    if (this.hand?.sideshowTimer) this.clock.clearTimeout(this.hand.sideshowTimer);
+    this.removeAllListeners();
+  }
+}
+
+export { GameError };

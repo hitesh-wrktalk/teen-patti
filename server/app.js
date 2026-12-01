@@ -1,0 +1,257 @@
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { join, normalize, extname, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Server } from 'socket.io';
+import { openDb } from './db.js';
+import { register, login, hashPin, validatePin, publicUser } from './auth.js';
+import { Table } from './game/table.js';
+import { buildView } from './game/view.js';
+
+const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
+// Server modules that the browser also uses (no Node APIs inside).
+const SHARED = { '/js/evaluate.js': fileURLToPath(new URL('./game/evaluate.js', import.meta.url)) };
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.woff2': 'font/woff2',
+};
+const SETTING_RANGES = {
+  boot: [1, 100000], chaalLimitX: [2, 4096], potLimitX: [4, 1000000], turnSeconds: [10, 120], startingChips: [0, 1000000000],
+};
+const MAX_FAILS = 5;
+const LOCKOUT_MS = 30000;
+
+export async function createApp({ dbPath = 'data/teenpatti.db', port = 3000, host = '0.0.0.0', timing } = {}) {
+  const db = openDb(dbPath);
+  const table = new Table({ settings: db.getSettings(), handNumber: db.maxHandId(), timing });
+  const fails = new Map(); // ip -> {count, until}
+
+  // ---------- HTTP ----------
+  const json = (res, status, body) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  const readBody = (req) => new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => {
+      data += c;
+      if (data.length > 2048) { reject(new Error('Body too large')); req.destroy(); }
+    });
+    req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch { reject(new Error('Bad JSON')); } });
+  });
+
+  async function api(req, res, path) {
+    const ip = req.socket.remoteAddress;
+    let body;
+    try { body = await readBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+    if (path === '/api/logout') {
+      if (typeof body.token === 'string') db.deleteSession(body.token);
+      return json(res, 200, { ok: true });
+    }
+    const f = fails.get(ip);
+    if (f && f.until > Date.now()) return json(res, 429, { error: 'Too many attempts — wait 30 seconds' });
+    try {
+      const out = path === '/api/register' ? register(db, body.username, body.pin) : login(db, body.username, body.pin);
+      fails.delete(ip);
+      broadcastLeaderboard();
+      return json(res, 200, out);
+    } catch (e) {
+      if (path === '/api/login') {
+        const n = (f?.count ?? 0) + 1;
+        fails.set(ip, { count: n >= MAX_FAILS ? 0 : n, until: n >= MAX_FAILS ? Date.now() + LOCKOUT_MS : 0 });
+        return json(res, 401, { error: e.message });
+      }
+      return json(res, 400, { error: e.message });
+    }
+  }
+
+  async function serveStatic(req, res, path) {
+    let rel;
+    try { rel = decodeURIComponent(path); } catch { rel = '/'; }
+    if (rel === '/' || rel === '/admin') rel = '/index.html';
+    const file = SHARED[rel] ?? normalize(join(PUBLIC_DIR, rel));
+    if (!SHARED[rel] && (!file.startsWith(PUBLIC_DIR) || file.includes(`${sep}..`))) { res.writeHead(404); return res.end('Not found'); }
+    try {
+      const data = await readFile(file);
+      res.writeHead(200, { 'content-type': MIME[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-cache' });
+      res.end(data);
+    } catch {
+      res.writeHead(404);
+      res.end('Not found');
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    const path = new URL(req.url, 'http://x').pathname;
+    if (req.method === 'POST' && ['/api/register', '/api/login', '/api/logout'].includes(path)) return api(req, res, path);
+    if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res, path);
+    res.writeHead(405);
+    res.end();
+  });
+
+  // ---------- Socket.IO ----------
+  const io = new Server(server, { serveClient: true });
+  const online = new Map(); // userId -> connected socket count
+
+  const liveChips = (u) => {
+    const idx = table.seatOf(u.id);
+    return idx === null ? u.chips : table.seats[idx].chips;
+  };
+  const meFor = (id) => {
+    const u = db.getUser(id);
+    return u && { ...publicUser(u), chips: liveChips(u) };
+  };
+  const leaderboard = () => db.leaderboard().map((r) => ({ ...r, online: online.has(r.id) }));
+  function broadcastLeaderboard() { io.emit('leaderboard', leaderboard()); }
+
+  let pending = false;
+  const broadcastState = () => {
+    if (pending) return;
+    pending = true;
+    queueMicrotask(() => {
+      pending = false;
+      for (const id of online.keys()) {
+        io.to(`user:${id}`).emit('state', buildView(table, id));
+        io.to(`user:${id}`).emit('me', meFor(id));
+      }
+    });
+  };
+
+  table.on('change', broadcastState);
+  table.on('event', (e) => io.emit('event', e));
+  table.on('handEnd', (r) => {
+    try {
+      db.applyHandResult(r);
+    } catch (e) {
+      console.error('[teen-patti] failed to save hand', e);
+    }
+    broadcastLeaderboard();
+  });
+
+  io.use((socket, next) => {
+    const user = db.getSessionUser(socket.handshake.auth?.token);
+    if (!user) return next(new Error('unauthorized'));
+    socket.data.userId = user.id;
+    next();
+  });
+
+  const requireAdmin = (socket) => {
+    if (!db.getUser(socket.data.userId)?.isAdmin) throw new Error('Admins only');
+  };
+  const intIn = (v, lo, hi, label) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < lo || n > hi) throw new Error(`${label} must be a whole number from ${lo} to ${hi}`);
+    return n;
+  };
+
+  io.on('connection', (socket) => {
+    const id = socket.data.userId;
+    socket.join(`user:${id}`);
+    online.set(id, (online.get(id) ?? 0) + 1);
+    db.touch(id);
+    table.setConnected(id, true);
+    socket.emit('me', meFor(id));
+    socket.emit('state', buildView(table, id));
+    broadcastLeaderboard();
+
+    const on = (ev, fn) => socket.on(ev, (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      try {
+        reply({ ok: true, ...(fn(payload ?? {}) ?? {}) });
+      } catch (e) {
+        reply({ ok: false, error: e.message });
+      }
+    });
+
+    on('sit', ({ seat }) => {
+      const u = db.getUser(id);
+      table.sit(id, u.username, u.chips, seat ?? undefined);
+    });
+    on('stand', () => table.stand(id));
+    on('sitOut', ({ value }) => table.setSittingOut(id, value));
+    on('act', ({ type, seq, accept }) => table.act(id, { type, seq, accept }));
+    on('leaderboard', () => ({ leaderboard: leaderboard() }));
+
+    on('admin:users', () => {
+      requireAdmin(socket);
+      return {
+        users: db.listUsers().map((u) => ({
+          id: u.id, username: u.username, chips: liveChips(u), isAdmin: u.isAdmin, online: online.has(u.id),
+          lastSeen: u.lastSeen, seated: table.seatOf(u.id) !== null, handsPlayed: u.handsPlayed, handsWon: u.handsWon,
+        })),
+        settings: db.getSettings(),
+      };
+    });
+    on('admin:addChips', ({ userId, amount }) => {
+      requireAdmin(socket);
+      const n = intIn(amount, 1, 100000000, 'Amount');
+      if (!db.getUser(userId)) throw new Error('No such player');
+      db.addChips(userId, n, 'admin_add');
+      table.addChips(userId, n);
+      io.to(`user:${userId}`).emit('me', meFor(userId));
+      io.to(`user:${userId}`).emit('toast', { text: `+${n.toLocaleString()} chips from the admin` });
+      broadcastLeaderboard();
+      broadcastState();
+    });
+    on('admin:kick', ({ userId }) => {
+      requireAdmin(socket);
+      if (table.seatOf(userId) === null) throw new Error('That player is not seated');
+      table.stand(userId); // mid-hand: packs them now, frees the seat when the hand ends
+      io.to(`user:${userId}`).emit('toast', { text: 'The admin removed you from the table' });
+      broadcastLeaderboard();
+    });
+    on('admin:resetPin', ({ userId, pin }) => {
+      requireAdmin(socket);
+      if (!db.getUser(userId)) throw new Error('No such player');
+      const { hash, salt } = hashPin(validatePin(pin));
+      db.setPin(userId, hash, salt);
+    });
+    on('admin:settings', (partial) => {
+      requireAdmin(socket);
+      const clean = {};
+      for (const [k, [lo, hi]] of Object.entries(SETTING_RANGES)) {
+        if (partial[k] !== undefined && partial[k] !== '') clean[k] = intIn(partial[k], lo, hi, k);
+      }
+      const settings = db.setSettings(clean);
+      table.updateSettings(settings);
+      return { settings };
+    });
+    on('admin:setAdmin', ({ userId, value }) => {
+      requireAdmin(socket);
+      const u = db.getUser(userId);
+      if (!u) throw new Error('No such player');
+      if (!value && u.isAdmin && db.countAdmins() <= 1) throw new Error('Can\'t remove the last admin');
+      db.setAdmin(userId, !!value);
+      io.to(`user:${userId}`).emit('me', meFor(userId));
+    });
+
+    socket.on('disconnect', () => {
+      const n = (online.get(id) ?? 1) - 1;
+      if (n <= 0) {
+        online.delete(id);
+        table.setConnected(id, false);
+        db.touch(id);
+        broadcastLeaderboard();
+      } else online.set(id, n);
+    });
+  });
+
+  await new Promise((resolve) => server.listen(port, host, resolve));
+  let closed = false;
+
+  return {
+    server, io, db, table,
+    port: server.address().port,
+    async close() {
+      if (closed) return;
+      closed = true;
+      table.destroy();
+      io.disconnectSockets(true);
+      const done = new Promise((resolve) => io.close(() => resolve()));
+      server.closeAllConnections();
+      await done;
+      db.close();
+    },
+  };
+}

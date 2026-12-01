@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#0b0604">
+  <title>Teen Patti</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♠</text></svg>">
+  <link rel="stylesheet" href="/css/ui.css">
+  <link rel="stylesheet" href="/css/cards.css">
+  <link rel="stylesheet" href="/css/table.css">
+</head>
+<body>
+  <!-- ============ LOGIN ============ -->
+  <section id="login-view" class="login" hidden>
+    <div class="login-fan" aria-hidden="true"></div>
+    <h1 class="brand"><span>Teen</span> Patti</h1>
+    <p class="tagline">Office table · play chips only</p>
+    <form id="login-form" class="login-card" autocomplete="off">
+      <label>Username
+        <input id="login-name" name="username" maxlength="16" autocapitalize="off" spellcheck="false" required>
+      </label>
+      <label>4-digit PIN
+        <input id="login-pin" name="pin" type="password" inputmode="numeric" pattern="\d{4}" maxlength="4" required>
+      </label>
+      <p id="login-error" class="form-error" role="alert"></p>
+      <button class="btn btn-gold btn-lg" id="login-submit" type="submit">Enter the table</button>
+      <button class="btn-link" id="login-toggle" type="button">New here? Create an account</button>
+    </form>
+  </section>
+
+  <!-- ============ TABLE ============ -->
+  <section id="game-view" class="game" hidden>
+    <header class="topbar">
+      <div class="brand-sm">♠ Teen Patti</div>
+      <div class="hand-no" id="hand-no"></div>
+      <div class="topbar-right">
+        <div class="my-balance" id="my-balance" title="Your chips"><span class="chip chip-sm"></span><b>0</b></div>
+        <button class="icon-btn" id="btn-sound" title="Sound on/off" aria-label="Toggle sound">🔊</button>
+        <button class="icon-btn" id="btn-board" title="Leaderboard" aria-label="Leaderboard">🏆</button>
+        <button class="icon-btn" id="btn-admin" title="Admin panel" aria-label="Admin panel" hidden>⚙️</button>
+        <div class="menu">
+          <button class="icon-btn" id="btn-menu" aria-label="Menu">☰</button>
+          <div class="menu-pop" id="menu-pop" hidden>
+            <div class="menu-who" id="menu-who"></div>
+            <button id="m-sitout">Sit out next hands</button>
+            <button id="m-stand">Leave seat</button>
+            <button id="m-logout">Log out</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="room">
+      <div class="table-wrap">
+        <div class="table-area" id="table-area">
+          <div class="rail"></div>
+          <div class="felt">
+            <div class="felt-logo">TEEN PATTI</div>
+            <div class="center">
+              <div class="dealer" id="dealer" aria-hidden="true"><div class="dealer-photo"></div><span class="dealer-tag">DEALER</span></div>
+              <div class="pot" id="pot">
+                <div class="pot-pile" id="pot-pile"></div>
+                <div class="pot-amt"><small>POT</small><b id="pot-amt">0</b></div>
+              </div>
+              <div class="stake" id="stake"></div>
+              <div class="status" id="status"></div>
+            </div>
+          </div>
+          <div class="spots" id="spots"></div>
+          <div class="seats" id="seats"></div>
+        </div>
+      </div>
+
+      <div class="bottom">
+        <div class="my-hand" id="my-hand">
+          <div class="my-cards" id="my-cards"></div>
+          <div class="my-hand-name" id="my-hand-name"></div>
+        </div>
+        <div class="me-slot" id="me-slot"></div>
+        <div class="action-bar" id="action-bar"></div>
+      </div>
+    </main>
+
+    <aside class="drawer" id="drawer" aria-hidden="true">
+      <div class="drawer-head">
+        <div class="tabs">
+          <button class="tab active" data-tab="board">Leaderboard</button>
+          <button class="tab" data-tab="log">Hand log</button>
+        </div>
+        <button class="icon-btn" id="drawer-close" aria-label="Close">✕</button>
+      </div>
+      <div class="tab-body" id="tab-board"><ol class="board" id="board"></ol></div>
+      <div class="tab-body" id="tab-log" hidden><ul class="log" id="log"></ul></div>
+    </aside>
+  </section>
+
+  <!-- ============ MODALS / OVERLAYS ============ -->
+  <div class="modal" id="sideshow-modal" hidden>
+    <div class="modal-card sideshow-card">
+      <h2>Side-show?</h2>
+      <p id="sideshow-text"></p>
+      <div class="sideshow-timer"><div id="sideshow-bar"></div></div>
+      <div class="row">
+        <button class="btn btn-ghost" id="ss-deny">Deny</button>
+        <button class="btn btn-gold" id="ss-accept">Accept</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="admin-modal" hidden>
+    <div class="modal-card admin-card">
+      <div class="admin-head">
+        <h2>Admin</h2>
+        <button class="icon-btn" id="admin-close" aria-label="Close">✕</button>
+      </div>
+      <h3>Players</h3>
+      <div class="admin-users" id="admin-users"></div>
+      <h3>Table settings <small>(apply from the next hand)</small></h3>
+      <form class="admin-settings" id="admin-settings">
+        <label>Boot<input name="boot" type="number" min="1"></label>
+        <label>Chaal limit (× boot)<input name="chaalLimitX" type="number" min="2"></label>
+        <label>Pot limit (× boot)<input name="potLimitX" type="number" min="4"></label>
+        <label>Turn timer (sec)<input name="turnSeconds" type="number" min="10" max="120"></label>
+        <label>Starting chips<input name="startingChips" type="number" min="0"></label>
+        <button class="btn btn-gold" type="submit">Save settings</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="banner" id="banner" hidden></div>
+  <div class="fx-layer" id="fx-layer" aria-hidden="true"></div>
+  <canvas class="confetti" id="confetti" aria-hidden="true"></canvas>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
