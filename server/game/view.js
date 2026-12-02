@@ -69,6 +69,13 @@ export function buildView(table, userId) {
     turnEndsIn: table.phase === 'playing' ? remaining(h.turnEndsAt, now) : null,
     turnMs: h?.turnMs ?? table.settings.turnSeconds * 1000,
     seq: h?.seq ?? 0,
+    // Side-bets are public: who backed whom with how much, and the pool.
+    sideBets: h ? {
+      open: table.phase === 'playing' && h.betsOpen,
+      pool: Object.values(h.sideBets).reduce((a, b) => a + b.amount, 0),
+      bets: Object.values(h.sideBets).map(({ name, seat, amount }) => ({ name, seat, amount })),
+      min: h.boot,
+    } : null,
     sideshow: ss ? { from: ss.from, to: ss.to, endsIn: remaining(ss.endsAt, now) } : null,
     seats,
     lastResult: inResult ? table.lastResult : null,
@@ -79,6 +86,7 @@ export function buildView(table, userId) {
       seen: !!myPlayer?.seen,
       packed: !!myPlayer?.packed,
       cards: mySeat !== null ? visibleCards(mySeat) : null,
+      sideBet: (userId != null && h?.sideBets[userId]) ? { seat: h.sideBets[userId].seat, amount: h.sideBets[userId].amount } : null,
       actions: table.actionsFor(userId),
       sideshowPrompt: ss && ss.to === mySeat && mySeat !== null
         ? { fromSeat: ss.from, fromName: table.seats[ss.from]?.name, endsIn: remaining(ss.endsAt, now) }

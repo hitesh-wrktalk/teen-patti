@@ -151,6 +151,11 @@ function addLog(e) {
     html = `Side-show ${esc(name(e.from))} vs ${esc(name(e.to))}: <b>${esc(name(e.loser))}</b> packed`;
   } else if (e.type === 'friendlyResult' && e.outcome === 'accepted') {
     html = `Friendly show: <b>${esc(name(e.to))}</b> showed ${esc(name(e.from))} their cards`;
+  } else if (e.type === 'sideBetResult') {
+    const won = e.bets.filter((b) => b.net > 0).map((b) => `${esc(b.name)} +${fmt(b.net)}`);
+    html = e.refunded
+      ? `Side pool ${fmt(e.pool)}: nobody backed the winner, all bets returned`
+      : `Side pool <b>${fmt(e.pool)}</b>: ${won.length ? won.join(', ') : 'no winners'}`;
   } else if (e.type === 'sessionEnd') {
     const n = e.net >= 0 ? `${fmt(e.net)} up` : `${fmt(-e.net)} down`;
     html = `<b>${esc(e.name)}</b> left the table ${n} after ${e.hands} hand${e.hands === 1 ? '' : 's'}`;

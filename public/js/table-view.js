@@ -30,6 +30,7 @@ export function createTableView({ send, getMe = () => null }) {
   let ringKey = '';
   let ssKey = '';
   let lastTick = 0;
+  let betPick = 0; // side-bet amount picked by a spectator (index into the presets)
   const myCardEls = [0, 1, 2].map(() => cardEl('lg'));
   myCardEls.forEach((c) => myCardsEl.appendChild(c));
 
@@ -346,8 +347,9 @@ export function createTableView({ send, getMe = () => null }) {
         pile.appendChild(stack);
       }
     }
+    const side = v.sideBets?.pool ? ` · side pool ${fmt(v.sideBets.pool)}` : '';
     $('stake').textContent = v.phase === 'playing'
-      ? `Chaal · blind ${fmt(v.stake)} · seen ${fmt(v.stake * 2)}`
+      ? `Chaal · blind ${fmt(v.stake)} · seen ${fmt(v.stake * 2)}${side}`
       : `Boot ${fmt(v.settings.boot)}`;
   }
 
@@ -382,6 +384,7 @@ export function createTableView({ send, getMe = () => null }) {
     const me = v.me;
     const a = me.actions;
     if (me.seat === null) {
+      renderSideBets(v);
       actionBar.appendChild(msg('Tap an empty SIT spot to join the table'));
       return;
     }
@@ -439,6 +442,53 @@ export function createTableView({ send, getMe = () => null }) {
     if (a.show != null) sec.appendChild(btn('Show', fmt(a.show), 'btn-gold', act('show')));
     if (sec.childElementCount) actionBar.appendChild(sec);
     actionBar.appendChild(pri);
+  }
+
+  /** People watching: back a player in the first round, then see where their bet stands. */
+  function renderSideBets(v) {
+    const sb = v.sideBets;
+    if (v.phase !== 'playing' || !sb) return;
+    const mine = v.me.sideBet;
+    if (mine) {
+      actionBar.appendChild(msg(`You backed ${nameOf(mine.seat)} with ${fmt(mine.amount)} · side pool ${fmt(sb.pool)}`));
+      return;
+    }
+    if (!sb.open) {
+      if (sb.pool) actionBar.appendChild(msg(`Side-bets closed · pool ${fmt(sb.pool)}`));
+      return;
+    }
+    const balance = getMe()?.chips ?? 0;
+    const presets = [1, 5, 10, 50].map((x) => x * sb.min).filter((x) => x <= balance);
+    if (!presets.length) {
+      actionBar.appendChild(msg(`Side-bets are open, but you need ${fmt(sb.min)} chips to join`));
+      return;
+    }
+    betPick = Math.min(betPick, presets.length - 1);
+    const box = document.createElement('div');
+    box.className = 'side-bet';
+    const head = document.createElement('div');
+    head.className = 'side-bet-head';
+    head.textContent = `Side-bet: back who wins this hand${sb.pool ? ` · pool ${fmt(sb.pool)}` : ''}`;
+    const amounts = document.createElement('div');
+    amounts.className = 'side-bet-amounts';
+    presets.forEach((x, k) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `pill${k === betPick ? ' on' : ''}`;
+      b.textContent = fmt(x);
+      b.setAttribute('aria-pressed', String(k === betPick));
+      b.addEventListener('click', () => { betPick = k; render(view); });
+      amounts.appendChild(b);
+    });
+    const who = document.createElement('div');
+    who.className = 'side-bet-who';
+    for (let i = 0; i < SEATS; i++) {
+      const s = v.seats[i];
+      if (!s?.inHand || s.packed) continue;
+      who.appendChild(btn(s.name, `back · ${fmt(presets[betPick])}`, 'btn-blue', () => send('sideBet', { seat: i, amount: presets[betPick] })));
+    }
+    box.append(head, amounts, who);
+    actionBar.appendChild(box);
   }
 
   /** "X asks to see your cards" with Deny / Show. Doesn't block the action buttons below it. */
@@ -579,6 +629,19 @@ export function createTableView({ send, getMe = () => null }) {
         if (e.userId === getMe()?.id) showSession(e);
         else toast(`${e.name} left the table ${e.net >= 0 ? `${fmt(e.net)} up` : `${fmt(-e.net)} down`}`);
         break;
+      case 'sideBet':
+        toast(`${e.name} backed ${nameOf(e.seat)} with ${fmt(e.amount)} · side pool ${fmt(e.pool)}`);
+        break;
+      case 'sideBetResult': {
+        const mine = e.bets.find((b) => b.userId === getMe()?.id);
+        if (!mine) break;
+        setTimeout(() => {
+          if (e.refunded) toast(`Nobody backed the winner: your ${fmt(mine.amount)} side-bet is returned`);
+          else if (mine.net > 0) { toast(`Your side-bet won ${fmt(mine.net)}!`); sfx.win(); }
+          else toast(`Your side-bet on ${nameOf(mine.seat)} lost ${fmt(mine.amount)}`, 'err');
+        }, speed(1200));
+        break;
+      }
       case 'reaction':
         floatEmoji(avatarOf(e.seat), e.emoji);
         break;

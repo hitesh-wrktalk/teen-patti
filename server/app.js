@@ -177,6 +177,10 @@ export async function createApp({ dbPath = 'data/teenpatti.db', port = 3000, hos
     on('friendlyShow', ({ seat }) => table.friendlyShow(id, seat));
     on('friendlyReply', ({ accept }) => table.friendlyReply(id, accept));
     on('leaderboard', () => ({ leaderboard: leaderboard() }));
+    on('sideBet', ({ seat, amount }) => {
+      const u = db.getUser(id);
+      table.placeSideBet(id, u.username, u.chips, seat, amount); // not seated, so the saved balance is theirs to bet
+    });
     on('react', ({ emoji }) => {
       if (!REACTIONS.includes(emoji)) throw new Error('Unknown reaction');
       const seat = table.seatOf(id);

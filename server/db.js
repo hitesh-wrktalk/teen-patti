@@ -99,10 +99,15 @@ export function openDb(path = 'data/teenpatti.db') {
       });
       return db.getUser(userId);
     },
-    /** deltas: {userId: net}, stats: {userId: {won: bool}}. Must sum to zero. Returns hand id. */
-    applyHandResult({ pot, winnerIds, summary, deltas, stats }) {
+    /**
+     * deltas: {userId: net}, stats: {userId: {won: bool}}; sideDeltas: spectators' side-bet results.
+     * Each must sum to zero. Returns hand id.
+     */
+    applyHandResult({ pot, winnerIds, summary, deltas, stats, sideDeltas = {} }) {
       const sum = Object.values(deltas).reduce((a, b) => a + b, 0);
       if (sum !== 0) throw new Error(`hand deltas must sum to zero, got ${sum}`);
+      const sideSum = Object.values(sideDeltas).reduce((a, b) => a + b, 0);
+      if (sideSum !== 0) throw new Error(`side-bet deltas must sum to zero, got ${sideSum}`);
       return tx(() => {
         const r = q('INSERT INTO hands (ended_at, pot, winner_ids, summary_json) VALUES (?, ?, ?, ?)')
           .run(now(), pot, JSON.stringify(winnerIds), JSON.stringify(summary));
@@ -113,6 +118,10 @@ export function openDb(path = 'data/teenpatti.db') {
              biggest_pot = CASE WHEN ? = 1 AND ? > biggest_pot THEN ? ELSE biggest_pot END WHERE id = ?`)
             .run(delta, won, won, pot, pot, Number(uid));
           q('INSERT INTO ledger (user_id, delta, reason, hand_id, at) VALUES (?, ?, ?, ?, ?)').run(Number(uid), delta, 'hand', handId, now());
+        }
+        for (const [uid, delta] of Object.entries(sideDeltas)) {
+          q('UPDATE users SET chips = chips + ? WHERE id = ?').run(delta, Number(uid));
+          q('INSERT INTO ledger (user_id, delta, reason, hand_id, at) VALUES (?, ?, ?, ?, ?)').run(Number(uid), delta, 'sidebet', handId, now());
         }
         return handId;
       });

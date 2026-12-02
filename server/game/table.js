@@ -50,6 +50,9 @@ export class Table extends EventEmitter {
 
   sit(userId, name, chips, seatIndex) {
     if (this.seatOf(userId) !== null) fail('You are already seated');
+    // A side-bet is settled from the bettor's saved balance when the hand ends; sitting before then would
+    // put that balance on the table.
+    if (this.phase === 'playing' && this.hand.sideBets[userId]) fail('You have a side-bet on this hand — sit down once it ends');
     let idx = seatIndex;
     if (idx === undefined || idx === null) idx = this.seats.findIndex((s) => s === null);
     if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_SEATS) fail('No free seat');
@@ -186,6 +189,9 @@ export class Table extends EventEmitter {
       privateReveals: {},
       friendly: {}, // target seat -> pending friendly-show request {from, endsAt, timer}
       friendlyAsked: [], // "from:to" pairs already asked this hand (one ask per pair)
+      sideBets: {}, // spectator userId -> {userId, name, seat, amount}
+      betsOpen: true, // side-bets: open until everyone has acted once or someone packs
+      acted: [], // seats that have made a betting move this hand
       log: [],
     };
     this.phase = 'playing';
@@ -231,6 +237,7 @@ export class Table extends EventEmitter {
     const h = this.hand;
     h.players[seat].packed = true;
     if (h.friendly[seat]) this._resolveFriendly(seat, false, 'cancelled'); // only players still in can show
+    this._closeSideBets();
     h.log.push({ seat, action: 'pack', why });
     this._emit({ type: 'pack', seat, why });
   }
@@ -272,6 +279,7 @@ export class Table extends EventEmitter {
     this._clearTurnTimer();
     if (h.sideshowTimer) this.clock.clearTimeout(h.sideshowTimer);
     this._clearFriendly(h);
+    h.betsOpen = false;
     const ordered = [...winnerSeats].sort((a, b) => ((a - h.dealer - 1 + MAX_SEATS) % MAX_SEATS) - ((b - h.dealer - 1 + MAX_SEATS) % MAX_SEATS));
     const share = Math.floor(h.pot / ordered.length);
     let rem = h.pot - share * ordered.length;
@@ -294,17 +302,22 @@ export class Table extends EventEmitter {
         if (i in won) s.session.wins += 1;
       }
     }
-    this.lastResult = { handNumber: h.number, reason, handName, winners, reveals, pot: h.pot };
+    const side = this._settleSideBets(winners.map((w) => w.seat));
+    this.lastResult = { handNumber: h.number, reason, handName, winners, reveals, pot: h.pot, sideBets: side.summary };
     this.phase = 'result';
     this.resultEndsAt = this.clock.now() + this.timing.result;
     this._emit({ type: 'win', winners, reason, handName, reveals, pot: h.pot });
+    if (side.summary) this._emit({ type: 'sideBetResult', ...side.summary });
     this.emit('handEnd', {
       handNumber: h.number,
       deltas,
       stats,
       pot: h.pot,
       winnerIds: winners.map((w) => w.userId),
-      summary: { reason, handName, log: h.log, winners: winners.map(({ userId, amount }) => ({ userId, amount })) },
+      sideDeltas: side.deltas,
+      summary: {
+        reason, handName, log: h.log, winners: winners.map(({ userId, amount }) => ({ userId, amount })), sideBets: side.summary,
+      },
     });
     this.timer = this.clock.setTimeout(() => this._afterResult(), this.timing.result);
   }
@@ -456,6 +469,7 @@ export class Table extends EventEmitter {
         if (chips < chaal) fail('Not enough chips');
         this._bet(seat, chaal, 'sideshow');
         this.seats[seat].missed = 0;
+        this._noteActed(seat);
         if (this._checkPotLimit()) { // the bet itself hit the pot limit: showdown instead of a side-show
           this._changed();
           return;
@@ -479,6 +493,7 @@ export class Table extends EventEmitter {
     }
 
     this.seats[seat].missed = 0;
+    if (type !== 'pack') this._noteActed(seat);
     if (this._checkLastStanding() || this._checkPotLimit()) {
       this._changed();
       return;
@@ -527,6 +542,73 @@ export class Table extends EventEmitter {
       wins,
       minutes: Math.round((this.clock.now() - startedAt) / 60000),
     });
+  }
+
+  // ---------- spectator side-bets ----------
+  // People watching (not seated) back one player in the hand. All side-bets on a hand form one pool;
+  // those who backed the winner share it in proportion to their bets, so chips are never created.
+  // Nobody backed the winner: every bet is returned. Bets are open in the first round only: until
+  // every player has made a move or someone packs, so later bets can't follow the play.
+
+  placeSideBet(userId, name, balance, target, amount) {
+    if (this.phase !== 'playing') fail('No hand in progress');
+    const h = this.hand;
+    if (this.seatOf(userId) !== null) fail('Only people watching can place side-bets');
+    if (!h.betsOpen) fail('Side-bets are closed for this hand');
+    if (h.sideBets[userId]) fail('You already have a side-bet on this hand');
+    const t = Number(target);
+    if (!Number.isInteger(t) || !h.players[t] || h.players[t].packed) fail('That player is not in the hand');
+    const n = Number(amount);
+    if (!Number.isInteger(n) || n < h.boot) fail(`A side-bet is at least ${h.boot}`);
+    if (n > balance) fail('Not enough chips');
+    h.sideBets[userId] = { userId, name, seat: t, amount: n };
+    this._emit({ type: 'sideBet', name, seat: t, amount: n, pool: this._sidePool() });
+    this._changed();
+  }
+
+  _sidePool() {
+    return Object.values(this.hand.sideBets).reduce((a, b) => a + b.amount, 0);
+  }
+
+  _noteActed(seat) {
+    const h = this.hand;
+    if (!h.acted.includes(seat)) h.acted.push(seat);
+    if (h.acted.length >= h.order.length) this._closeSideBets();
+  }
+
+  _closeSideBets() {
+    const h = this.hand;
+    if (!h.betsOpen) return;
+    h.betsOpen = false;
+    this._emit({ type: 'sideBetsClosed', pool: this._sidePool() });
+  }
+
+  /** Share the side pool among the bets on the winners. Returns per-user deltas (summing to 0) and a summary. */
+  _settleSideBets(winnerSeats) {
+    const bets = Object.values(this.hand.sideBets);
+    if (!bets.length) return { deltas: {}, summary: null };
+    const pool = bets.reduce((a, b) => a + b.amount, 0);
+    const winning = bets.filter((b) => winnerSeats.includes(b.seat));
+    const backed = winning.reduce((a, b) => a + b.amount, 0);
+    const payout = new Map();
+    if (!backed) {
+      for (const b of bets) payout.set(b, b.amount); // nobody backed the winner: all bets returned
+    } else {
+      let left = pool;
+      for (const b of winning) {
+        const share = Math.floor((pool * b.amount) / backed);
+        payout.set(b, share);
+        left -= share;
+      }
+      for (let k = 0; left > 0; k = (k + 1) % winning.length, left -= 1) payout.set(winning[k], payout.get(winning[k]) + 1);
+    }
+    const deltas = {};
+    const results = bets.map((b) => {
+      const got = payout.get(b) ?? 0;
+      deltas[b.userId] = got - b.amount;
+      return { userId: b.userId, name: b.name, seat: b.seat, amount: b.amount, payout: got, net: got - b.amount };
+    });
+    return { deltas, summary: { pool, refunded: !backed, bets: results } };
   }
 
   // ---------- friendly show ----------
