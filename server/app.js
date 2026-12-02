@@ -19,12 +19,15 @@ const SETTING_RANGES = {
   boot: [1, 100000], chaalLimitX: [2, 4096], potLimitX: [4, 1000000], turnSeconds: [10, 120], startingChips: [0, 1000000000],
 };
 const MAX_FAILS = 5;
+export const REACTIONS = ['👍', '😂', '😱', '🔥'];
+const REACT_GAP_MS = 1000; // per user: at most one reaction a second
 const LOCKOUT_MS = 30000;
 
 export async function createApp({ dbPath = 'data/teenpatti.db', port = 3000, host = '0.0.0.0', timing } = {}) {
   const db = openDb(dbPath);
   const table = new Table({ settings: db.getSettings(), handNumber: db.maxHandId(), timing });
   const fails = new Map(); // ip -> {count, until}
+  const lastReaction = new Map(); // userId -> time of their last reaction
 
   // ---------- HTTP ----------
   const json = (res, status, body) => {
@@ -174,6 +177,15 @@ export async function createApp({ dbPath = 'data/teenpatti.db', port = 3000, hos
     on('friendlyShow', ({ seat }) => table.friendlyShow(id, seat));
     on('friendlyReply', ({ accept }) => table.friendlyReply(id, accept));
     on('leaderboard', () => ({ leaderboard: leaderboard() }));
+    on('react', ({ emoji }) => {
+      if (!REACTIONS.includes(emoji)) throw new Error('Unknown reaction');
+      const seat = table.seatOf(id);
+      if (seat === null) throw new Error('Take a seat to react');
+      const now = Date.now();
+      if (now - (lastReaction.get(id) ?? 0) < REACT_GAP_MS) return { skipped: true }; // too fast: dropped quietly
+      lastReaction.set(id, now);
+      io.emit('event', { type: 'reaction', seat, emoji });
+    });
 
     on('admin:users', () => {
       requireAdmin(socket);

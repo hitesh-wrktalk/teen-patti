@@ -164,6 +164,8 @@ function addLog(e) {
 function updateMenu() {
   const seat = view?.me.seat;
   const s = seat != null ? view.seats[seat] : null;
+  $('react-menu').hidden = !s; // reactions float over your own seat
+  if (!s) $('react-pop').hidden = true;
   $('m-stand').hidden = !s;
   $('m-sitout').hidden = !s;
   if (s) $('m-sitout').textContent = s.sittingOut ? "I'm back — deal me in" : 'Sit out next hands';
@@ -183,6 +185,16 @@ const soundBtn = $('btn-sound');
 const paintSound = () => { soundBtn.textContent = isMuted() ? '🔇' : '🔊'; };
 paintSound();
 soundBtn.addEventListener('click', () => { setMuted(!isMuted()); paintSound(); unlock(); sfx.chip(); });
+
+const reactPop = $('react-pop');
+$('btn-react').addEventListener('click', (e) => { e.stopPropagation(); reactPop.hidden = !reactPop.hidden; });
+reactPop.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-emoji]');
+  if (!b) return;
+  e.stopPropagation();
+  send('react', { emoji: b.dataset.emoji });
+});
+document.addEventListener('click', () => { reactPop.hidden = true; });
 
 const menuPop = $('menu-pop');
 $('btn-menu').addEventListener('click', (e) => { e.stopPropagation(); menuPop.hidden = !menuPop.hidden; });

@@ -1,6 +1,6 @@
 import { cardEl, setCard, chipEl, fmt } from './cards.js';
 import { evaluate } from './evaluate.js';
-import { flyCardBack, flyChips, confetti, banner, speed, toast } from './fx.js';
+import { flyCardBack, flyChips, confetti, banner, speed, toast, floatEmoji } from './fx.js';
 import { sfx } from './sound.js';
 
 const SEATS = 10;
@@ -546,6 +546,9 @@ export function createTableView({ send, getMe = () => null }) {
       case 'sideshowResult':
         if (e.outcome === 'accepted') toast(`Side-show: ${nameOf(e.loser)} lost and packed`);
         else if (e.outcome === 'denied' || e.outcome === 'timeout') toast(`${nameOf(e.to)} denied the side-show`);
+        break;
+      case 'reaction':
+        floatEmoji(avatarOf(e.seat), e.emoji);
         break;
       case 'friendlyRequest':
         if (e.to === view.me.seat) sfx.alert();

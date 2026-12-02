@@ -27,6 +27,26 @@ export function fly(node, fromEl, toEl, { duration = 450, delay = 0, rotate = 0,
   return anim.finished.then(() => node.remove(), () => node.remove());
 }
 
+/** An emoji that rises from a seat's avatar and fades out. */
+export function floatEmoji(el, emoji) {
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  const n = document.createElement('div');
+  n.className = 'float-emoji';
+  n.textContent = emoji;
+  layer().appendChild(n);
+  const x = r.left + r.width / 2 - n.offsetWidth / 2;
+  const y = r.top - n.offsetHeight / 2;
+  const at = (dy, s) => `translate(${x}px, ${y + dy}px) scale(${s})`;
+  const anim = n.animate([
+    { transform: at(10, 0.5), opacity: 0 },
+    { transform: at(-18, 1.25), opacity: 1, offset: 0.18 },
+    { transform: at(-30, 1), opacity: 1, offset: 0.5 },
+    { transform: at(-80, 1), opacity: 0 },
+  ], { duration: speed(1800), easing: 'ease-out' });
+  anim.finished.then(() => n.remove(), () => n.remove());
+}
+
 export function flyCardBack(fromEl, toEl, opts) {
   const n = document.createElement('div');
   n.className = 'fly-card';
