@@ -38,9 +38,17 @@ Use another port with `PORT=4000 npm start`. Data lives in `data/teenpatti.db`
 
 Keep it at **1 replica**: the table state lives in memory.
 
-## Leaderboard
+## Leaderboard and stats
 
-Ranked by chips. Each row also shows hands won, hands played, best pot won and the **win rate** (hands won ÷ hands played).
+- **Period:** Today, This week (from Monday) or All time, on your device's clock. All time ranks by chips now; Today and This week rank by chips won or lost in that period (side-bets included).
+- **Sort:** Chips, Win rate (hands won ÷ hands played; players with fewer than 10 hands all time, 5 this week or 3 today go below) or Best pot.
+- **Tap a player** (or ☰ → My stats) for their stats: chips, win rate, best hand won at a show, biggest win, current streak and longest win streak, chips won at the table and from side-bets, and a chart of their chips over time.
+
+## At the table
+
+- **Reactions:** seated players tap 😀 and pick 👍 😂 😱 🔥; it floats up from their seat on every screen (one a second).
+- **Side-bets** (for people watching, not seated): back one player to win the hand, from the boot up to your balance. All side-bets on a hand form one pool; those who backed the winner share it in proportion to their bets. Nobody backed the winner: every bet is returned. Open in the first round only, until every player has moved or someone packs. One per hand; you can't sit down until it's settled.
+- **Session summary:** when you leave your seat you get a card with your chips at the start and end, rebuys (admin top-ups, not counted as winnings), net won or lost, hands and wins. The table gets a one-line note.
 
 ## Accounts
 

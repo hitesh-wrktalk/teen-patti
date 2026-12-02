@@ -176,7 +176,17 @@ export async function createApp({ dbPath = 'data/teenpatti.db', port = 3000, hos
     on('act', ({ type, seq, accept }) => table.act(id, { type, seq, accept }));
     on('friendlyShow', ({ seat }) => table.friendlyShow(id, seat));
     on('friendlyReply', ({ accept }) => table.friendlyReply(id, accept));
-    on('leaderboard', () => ({ leaderboard: leaderboard() }));
+    on('leaderboard', ({ since } = {}) => {
+      if (since == null) return { leaderboard: leaderboard() };
+      const from = intIn(since, 0, Date.now() + 86_400_000, 'since');
+      return { leaderboard: db.leaderboardSince(from).map((r) => ({ ...r, online: online.has(r.id) })) };
+    });
+    on('stats', ({ userId }) => {
+      const stats = db.userStats(Number(userId));
+      if (!stats) throw new Error('No such player');
+      const u = db.getUser(stats.id);
+      return { stats: { ...stats, chips: liveChips(u) } }; // a seated player's chips include the hand in play
+    });
     on('sideBet', ({ seat, amount }) => {
       const u = db.getUser(id);
       table.placeSideBet(id, u.username, u.chips, seat, amount); // not seated, so the saved balance is theirs to bet

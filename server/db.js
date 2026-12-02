@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { HAND_NAMES } from './game/evaluate.js';
 
 export const DEFAULT_SETTINGS = { boot: 10, chaalLimitX: 128, potLimitX: 1024, turnSeconds: 30, startingChips: 10000 };
 
@@ -41,7 +42,13 @@ CREATE TABLE IF NOT EXISTS hands (
   summary_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ledger_at ON ledger(at);
+CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, id);
 `;
+
+/** True when the ledger row's user is among its hand's winners. */
+const WON = 'EXISTS (SELECT 1 FROM json_each(h.winner_ids) j WHERE j.value = l.user_id)';
+const CHART_POINTS = 120;
 
 const toUser = (row) => row && {
   id: row.id,
@@ -131,6 +138,72 @@ export function openDb(path = 'data/teenpatti.db') {
       ORDER BY chips DESC, username_lc`).all().map((r) => ({
         id: r.id, username: r.username, chips: r.chips, handsWon: r.hands_won, handsPlayed: r.hands_played, biggestPot: r.biggest_pot,
       })),
+    /** Leaderboard for hands since `since` (ms): net chips won at the table and from side-bets, hands, wins, best pot won. */
+    leaderboardSince(since) {
+      return q(`SELECT u.id, u.username, u.chips,
+          SUM(l.delta) AS net,
+          SUM(l.reason = 'hand') AS played,
+          SUM(l.reason = 'hand' AND ${WON}) AS won,
+          COALESCE(MAX(CASE WHEN l.reason = 'hand' AND ${WON} THEN h.pot END), 0) AS best
+        FROM ledger l JOIN users u ON u.id = l.user_id LEFT JOIN hands h ON h.id = l.hand_id
+        WHERE l.at >= ? AND l.reason IN ('hand', 'sidebet')
+        GROUP BY u.id`).all(since).map((r) => ({
+        id: r.id, username: r.username, chips: r.chips, net: r.net, handsPlayed: r.played, handsWon: r.won, biggestPot: r.best,
+      }));
+    },
+    /** One player's record: hands, wins, streaks, best winning hand, biggest win, and chips over time. */
+    userStats(userId) {
+      const u = db.getUser(userId);
+      if (!u) return null;
+      const hands = q(`SELECT l.delta, l.at, h.pot, ${WON} AS won, json_extract(h.summary_json, '$.handName') AS handName
+        FROM ledger l JOIN hands h ON h.id = l.hand_id
+        WHERE l.user_id = ? AND l.reason = 'hand' ORDER BY l.id`).all(userId);
+      let longestWin = 0;
+      let run = 0;
+      let biggestWin = 0;
+      let biggestLoss = 0;
+      let best = -1;
+      for (const x of hands) {
+        run = x.won ? run + 1 : 0;
+        longestWin = Math.max(longestWin, run);
+        if (x.won) biggestWin = Math.max(biggestWin, x.delta);
+        else biggestLoss = Math.min(biggestLoss, x.delta);
+        if (x.won && x.handName) best = Math.max(best, HAND_NAMES.indexOf(x.handName));
+      }
+      let streak = null; // the current run: wins or losses, from the latest hand back
+      if (hands.length) {
+        const won = !!hands[hands.length - 1].won;
+        let n = 0;
+        for (let i = hands.length - 1; i >= 0 && !!hands[i].won === won; i--) n += 1;
+        streak = { won, count: n };
+      }
+      const sums = q(`SELECT reason, SUM(delta) AS total FROM ledger WHERE user_id = ? GROUP BY reason`).all(userId);
+      const total = (reason) => sums.find((r) => r.reason === reason)?.total ?? 0;
+      // Balance after every ledger row, thinned to at most CHART_POINTS points (the last one always kept).
+      const rows = q('SELECT delta, at FROM ledger WHERE user_id = ? ORDER BY id').all(userId);
+      let bal = 0;
+      const all = rows.map((r) => ({ at: r.at, chips: (bal += r.delta) }));
+      const step = Math.max(1, Math.ceil(all.length / CHART_POINTS));
+      const chart = all.filter((_, i) => i % step === 0 || i === all.length - 1);
+      return {
+        id: u.id,
+        username: u.username,
+        chips: u.chips,
+        handsPlayed: hands.length,
+        handsWon: hands.filter((x) => x.won).length,
+        biggestWin,
+        biggestLoss,
+        biggestPot: u.biggestPot,
+        bestHand: best >= 0 ? HAND_NAMES[best] : null,
+        streak,
+        longestWinStreak: longestWin,
+        netFromHands: total('hand'),
+        sideBetNet: total('sidebet'),
+        topUps: total('admin_add'),
+        startingChips: total('signup'),
+        chart,
+      };
+    },
     getSettings() {
       const out = { ...DEFAULT_SETTINGS };
       for (const { key, value } of q('SELECT key, value FROM settings').all()) {
