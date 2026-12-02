@@ -54,7 +54,11 @@ export class Table extends EventEmitter {
     if (idx === undefined || idx === null) idx = this.seats.findIndex((s) => s === null);
     if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_SEATS) fail('No free seat');
     if (this.seats[idx]) fail('That seat is taken');
-    this.seats[idx] = { userId, name, chips, sittingOut: false, connected: true, missed: 0, leaving: false };
+    this.seats[idx] = {
+      userId, name, chips, sittingOut: false, connected: true, missed: 0, leaving: false,
+      // From sitting down to leaving: the "leave with profit" summary.
+      session: { startChips: chips, startedAt: this.clock.now(), topUps: 0, hands: 0, wins: 0 },
+    };
     this._maybeCountdown();
     this._changed();
     return idx;
@@ -71,6 +75,7 @@ export class Table extends EventEmitter {
       this._changed();
       return;
     }
+    this._endSession(idx);
     this.seats[idx] = null;
     this._changed();
   }
@@ -101,6 +106,7 @@ export class Table extends EventEmitter {
     const idx = this.seatOf(userId);
     if (idx === null) return false;
     this.seats[idx].chips += amount;
+    this.seats[idx].session.topUps += amount; // admin top-ups count as rebuys, not winnings
     this._maybeCountdown();
     this._changed();
     return true;
@@ -282,6 +288,11 @@ export class Table extends EventEmitter {
       const p = h.players[i];
       deltas[p.userId] = (won[i] ?? 0) - p.contributed;
       stats[p.userId] = { won: i in won };
+      const s = this.seats[i];
+      if (s && s.userId === p.userId) {
+        s.session.hands += 1;
+        if (i in won) s.session.wins += 1;
+      }
     }
     this.lastResult = { handNumber: h.number, reason, handName, winners, reveals, pot: h.pot };
     this.phase = 'result';
@@ -304,7 +315,7 @@ export class Table extends EventEmitter {
     for (let i = 0; i < MAX_SEATS; i++) {
       const s = this.seats[i];
       if (!s) continue;
-      if (s.leaving) { this.seats[i] = null; continue; }
+      if (s.leaving) { this._endSession(i); this.seats[i] = null; continue; }
       if (s.missed >= MISSES_TO_SIT_OUT) { s.sittingOut = true; s.missed = 0; }
     }
     this.hand = null;
@@ -498,6 +509,24 @@ export class Table extends EventEmitter {
     if (this._checkLastStanding() || this._checkPotLimit()) return;
     h.turn = from;
     this._advanceTurn(from);
+  }
+
+  /** Tell the table how a player's time at the table went, as they leave the seat. */
+  _endSession(idx) {
+    const s = this.seats[idx];
+    const { startChips, startedAt, topUps, hands, wins } = s.session;
+    this._emit({
+      type: 'sessionEnd',
+      userId: s.userId,
+      name: s.name,
+      startChips,
+      topUps,
+      endChips: s.chips,
+      net: s.chips - startChips - topUps,
+      hands,
+      wins,
+      minutes: Math.round((this.clock.now() - startedAt) / 60000),
+    });
   }
 
   // ---------- friendly show ----------

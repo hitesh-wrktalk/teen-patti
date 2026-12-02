@@ -151,6 +151,9 @@ function addLog(e) {
     html = `Side-show ${esc(name(e.from))} vs ${esc(name(e.to))}: <b>${esc(name(e.loser))}</b> packed`;
   } else if (e.type === 'friendlyResult' && e.outcome === 'accepted') {
     html = `Friendly show: <b>${esc(name(e.to))}</b> showed ${esc(name(e.from))} their cards`;
+  } else if (e.type === 'sessionEnd') {
+    const n = e.net >= 0 ? `${fmt(e.net)} up` : `${fmt(-e.net)} down`;
+    html = `<b>${esc(e.name)}</b> left the table ${n} after ${e.hands} hand${e.hands === 1 ? '' : 's'}`;
   } else if (e.type === 'handStart') {
     html = `Hand #${e.number} — boot ${fmt(e.boot)}`;
   }

@@ -169,6 +169,15 @@ input { font: inherit; }
 .sideshow-timer { height: 6px; background: rgba(255,255,255,.1); border-radius: 3px; overflow: hidden; }
 .sideshow-timer > div { height: 100%; background: var(--gold); transform-origin: left; }
 
+.session-card { text-align: center; }
+.session-net { font-family: var(--font-display); font-size: 1.6rem; margin: 4px 0 14px; color: var(--gold-3); }
+.session-net.up { color: var(--green); }
+.session-net.down { color: #ff8a80; }
+.session-list { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; margin: 0; text-align: left; }
+.session-list dt { color: var(--ink-dim); }
+.session-list dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; white-space: nowrap; }
+.session-card .row { justify-content: center; }
+
 .admin-card { width: min(760px, 100%); max-height: 92vh; overflow: auto; }
 .admin-head { display: flex; justify-content: space-between; align-items: center; }
 .admin-card h3 { color: var(--ink-dim); font-size: .8rem; letter-spacing: .12em; text-transform: uppercase; margin: 18px 0 8px; }

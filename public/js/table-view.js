@@ -455,6 +455,34 @@ export function createTableView({ send, getMe = () => null }) {
     return box;
   }
 
+  /** The card you get when you leave your seat: how the time at the table went. */
+  function showSession(e) {
+    const signed = (n) => `${n > 0 ? '+' : n < 0 ? '−' : ''}${fmt(Math.abs(n))}`;
+    const net = $('session-net');
+    net.textContent = e.net > 0 ? `You left ${fmt(e.net)} up` : e.net < 0 ? `You left ${fmt(-e.net)} down` : 'You left even';
+    net.className = `session-net ${e.net > 0 ? 'up' : e.net < 0 ? 'down' : ''}`;
+    const rows = [
+      ['Chips when you sat down', fmt(e.startChips)],
+      ['Rebuys (admin top-ups)', e.topUps ? `+${fmt(e.topUps)}` : 'none'],
+      ['Chips when you left', fmt(e.endChips)],
+      ['Won or lost at the table', signed(e.net)],
+      ['Hands played', `${e.hands}`],
+      ['Hands won', e.hands ? `${e.wins} (${Math.round((100 * e.wins) / e.hands)}%)` : '0'],
+      ['Time at the table', e.minutes < 1 ? 'under a minute' : `${e.minutes} min`],
+    ];
+    const list = $('session-list');
+    list.innerHTML = '';
+    for (const [k, val] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = val;
+      list.append(dt, dd);
+    }
+    $('session-modal').hidden = false;
+  }
+  $('session-close').addEventListener('click', () => { $('session-modal').hidden = true; });
+
   function renderSideshow(v) {
     const p = v.me.sideshowPrompt;
     ssModal.hidden = !p;
@@ -546,6 +574,10 @@ export function createTableView({ send, getMe = () => null }) {
       case 'sideshowResult':
         if (e.outcome === 'accepted') toast(`Side-show: ${nameOf(e.loser)} lost and packed`);
         else if (e.outcome === 'denied' || e.outcome === 'timeout') toast(`${nameOf(e.to)} denied the side-show`);
+        break;
+      case 'sessionEnd':
+        if (e.userId === getMe()?.id) showSession(e);
+        else toast(`${e.name} left the table ${e.net >= 0 ? `${fmt(e.net)} up` : `${fmt(-e.net)} down`}`);
         break;
       case 'reaction':
         floatEmoji(avatarOf(e.seat), e.emoji);
