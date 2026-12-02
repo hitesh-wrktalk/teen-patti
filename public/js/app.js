@@ -122,6 +122,9 @@ function connect(token) {
 }
 
 // ---------- leaderboard & log ----------
+/** Share of hands played that were won, e.g. "23% wins"; a dash before the first hand. */
+const winPct = (r) => (r.handsPlayed > 0 ? `${Math.round((100 * r.handsWon) / r.handsPlayed)}% wins` : '– wins');
+
 function renderBoard() {
   const ol = $('board');
   ol.innerHTML = '';
@@ -131,7 +134,7 @@ function renderBoard() {
     li.innerHTML = `<div class="rank">${i < 3 ? ['🥇', '🥈', '🥉'][i] : i + 1}</div>
       <div class="who"><b><span class="dot ${r.online ? 'on' : ''}"></span><span class="nm"></span></b>
       <small>${r.handsWon} won · ${r.handsPlayed} played · best pot ${fmt(r.biggestPot)}</small></div>
-      <div class="amt">${fmt(r.chips)}</div>`;
+      <div class="amt">${fmt(r.chips)}<small class="pct">${winPct(r)}</small></div>`;
     li.querySelector('.nm').textContent = r.username;
     ol.appendChild(li);
   });
@@ -146,6 +149,8 @@ function addLog(e) {
     html = `${who} won <b>${fmt(e.pot)}</b>${e.handName ? ` with ${esc(e.handName)}` : ' (everyone else packed)'}`;
   } else if (e.type === 'sideshowResult' && e.outcome === 'accepted') {
     html = `Side-show ${esc(name(e.from))} vs ${esc(name(e.to))}: <b>${esc(name(e.loser))}</b> packed`;
+  } else if (e.type === 'friendlyResult' && e.outcome === 'accepted') {
+    html = `Friendly show: <b>${esc(name(e.to))}</b> showed ${esc(name(e.from))} their cards`;
   } else if (e.type === 'handStart') {
     html = `Hand #${e.number} — boot ${fmt(e.boot)}`;
   }

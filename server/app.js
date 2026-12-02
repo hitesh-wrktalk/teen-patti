@@ -171,6 +171,8 @@ export async function createApp({ dbPath = 'data/teenpatti.db', port = 3000, hos
     on('stand', () => table.stand(id));
     on('sitOut', ({ value }) => table.setSittingOut(id, value));
     on('act', ({ type, seq, accept }) => table.act(id, { type, seq, accept }));
+    on('friendlyShow', ({ seat }) => table.friendlyShow(id, seat));
+    on('friendlyReply', ({ accept }) => table.friendlyReply(id, accept));
     on('leaderboard', () => ({ leaderboard: leaderboard() }));
 
     on('admin:users', () => {

@@ -51,6 +51,9 @@ export function buildView(table, userId) {
 
   const myPlayer = mySeat !== null ? playerAt(mySeat) : null;
   const ss = h?.sideshow;
+  const friendlyTo = mySeat !== null ? h?.friendly?.[mySeat] : null;
+  const friendlyFromEntry = mySeat !== null && h?.friendly ? Object.entries(h.friendly).find(([, r]) => r.from === mySeat) : null;
+  const friendlyFrom = friendlyFromEntry ? { to: Number(friendlyFromEntry[0]), endsAt: friendlyFromEntry[1].endsAt } : null;
   return {
     phase: table.phase,
     handNumber: h?.number ?? table.handNumber,
@@ -79,6 +82,14 @@ export function buildView(table, userId) {
       actions: table.actionsFor(userId),
       sideshowPrompt: ss && ss.to === mySeat && mySeat !== null
         ? { fromSeat: ss.from, fromName: table.seats[ss.from]?.name, endsIn: remaining(ss.endsAt, now) }
+        : null,
+      // A packed player asked me to show them my cards (friendly show).
+      friendlyPrompt: friendlyTo && table.phase === 'playing'
+        ? { fromSeat: friendlyTo.from, fromName: table.seats[friendlyTo.from]?.name, endsIn: remaining(friendlyTo.endsAt, now) }
+        : null,
+      // My own open friendly-show request, while I wait for the answer.
+      friendlyWaiting: friendlyFrom && table.phase === 'playing'
+        ? { toSeat: friendlyFrom.to, toName: table.seats[friendlyFrom.to]?.name, endsIn: remaining(friendlyFrom.endsAt, now) }
         : null,
     },
   };

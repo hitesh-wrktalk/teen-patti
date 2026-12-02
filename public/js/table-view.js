@@ -397,11 +397,23 @@ export function createTableView({ send, getMe = () => null }) {
         : v.phase === 'playing' ? 'You will be dealt in next hand' : 'Get ready…'));
       return;
     }
+    const row = (cls) => { const d = document.createElement('div'); d.className = `act-row ${cls}`; return d; };
     if (me.packed) {
-      actionBar.appendChild(msg('You packed — next hand soon'));
+      const targets = v.phase === 'playing' ? (a.friendly ?? []) : [];
+      if (v.phase === 'playing' && me.friendlyWaiting) {
+        actionBar.appendChild(msg(`Waiting for ${me.friendlyWaiting.toName} to answer your friendly show…`));
+      } else if (targets.length) {
+        actionBar.appendChild(msg('You packed. Friendly show: ask a player to show you their cards'));
+        const asks = row('act-sec friendly-asks');
+        for (const t of targets) asks.appendChild(btn(nameOf(t), 'show me', 'btn-purple', () => send('friendlyShow', { seat: t })));
+        actionBar.appendChild(asks);
+      } else {
+        actionBar.appendChild(msg('You packed — next hand soon'));
+      }
       return;
     }
     if (v.phase !== 'playing') return;
+    if (me.friendlyPrompt) actionBar.appendChild(friendlyPrompt(me.friendlyPrompt));
     const myTurn = v.turnSeat === me.seat && !v.sideshow;
     if (myTurn) {
       const flag = document.createElement('div');
@@ -409,7 +421,6 @@ export function createTableView({ send, getMe = () => null }) {
       flag.textContent = 'YOUR TURN';
       actionBar.appendChild(flag);
     }
-    const row = (cls) => { const d = document.createElement('div'); d.className = `act-row ${cls}`; return d; };
     const sec = row('act-sec');
     const pri = row('act-pri');
     if (a.see) sec.appendChild(btn('See', 'cards', 'btn-ghost', () => send('act', { type: 'see' })));
@@ -428,6 +439,20 @@ export function createTableView({ send, getMe = () => null }) {
     if (a.show != null) sec.appendChild(btn('Show', fmt(a.show), 'btn-gold', act('show')));
     if (sec.childElementCount) actionBar.appendChild(sec);
     actionBar.appendChild(pri);
+  }
+
+  /** "X asks to see your cards" with Deny / Show. Doesn't block the action buttons below it. */
+  function friendlyPrompt(p) {
+    const box = document.createElement('div');
+    box.className = 'friendly-prompt';
+    const text = document.createElement('span');
+    text.textContent = `${p.fromName} (packed) asks to see your cards. Only they will see them.`;
+    box.append(
+      text,
+      btn('Deny', '', 'btn-ghost', () => send('friendlyReply', { accept: false })),
+      btn('Show', 'to them', 'btn-gold', () => send('friendlyReply', { accept: true })),
+    );
+    return box;
   }
 
   function renderSideshow(v) {
@@ -521,6 +546,19 @@ export function createTableView({ send, getMe = () => null }) {
       case 'sideshowResult':
         if (e.outcome === 'accepted') toast(`Side-show: ${nameOf(e.loser)} lost and packed`);
         else if (e.outcome === 'denied' || e.outcome === 'timeout') toast(`${nameOf(e.to)} denied the side-show`);
+        break;
+      case 'friendlyRequest':
+        if (e.to === view.me.seat) sfx.alert();
+        else if (e.from !== view.me.seat) toast(`${nameOf(e.from)} asked ${nameOf(e.to)} for a friendly show`);
+        break;
+      case 'friendlyResult':
+        if (e.outcome === 'cancelled') break;
+        if (e.from === view.me.seat) {
+          toast(e.outcome === 'accepted' ? `${nameOf(e.to)} showed you their cards` : `${nameOf(e.to)} declined your friendly show`, e.outcome === 'accepted' ? '' : 'err');
+          if (e.outcome === 'accepted') sfx.flip();
+        } else if (e.to !== view.me.seat) {
+          toast(e.outcome === 'accepted' ? `${nameOf(e.to)} showed ${nameOf(e.from)} their cards` : `${nameOf(e.to)} declined ${nameOf(e.from)}'s friendly show`);
+        }
         break;
       case 'show':
         sfx.alert();

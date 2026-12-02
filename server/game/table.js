@@ -6,6 +6,7 @@ export const MAX_SEATS = 10;
 export const COUNTDOWN_MS = 5000;
 export const RESULT_MS = 6000;
 export const SIDESHOW_MS = 15000;
+export const FRIENDLY_MS = 15000;
 const MISSES_TO_SIT_OUT = 2;
 
 export const realClock = {
@@ -24,7 +25,7 @@ const fail = (msg) => { throw new GameError(msg); };
 export class Table extends EventEmitter {
   constructor({ settings, clock = realClock, deckFn = () => shuffle(createDeck()), handNumber = 0, timing = {} }) {
     super();
-    this.timing = { countdown: COUNTDOWN_MS, result: RESULT_MS, sideshow: SIDESHOW_MS, ...timing };
+    this.timing = { countdown: COUNTDOWN_MS, result: RESULT_MS, sideshow: SIDESHOW_MS, friendly: FRIENDLY_MS, ...timing };
     this.settings = { ...settings };
     this.clock = clock;
     this.deckFn = deckFn;
@@ -65,6 +66,7 @@ export class Table extends EventEmitter {
     const p = this.hand?.players[idx];
     if (this.phase === 'playing' && p) {
       this.seats[idx].leaving = true;
+      this._cancelFriendlyFrom(idx);
       if (!p.packed) this._forcePack(idx, 'left');
       this._changed();
       return;
@@ -176,6 +178,8 @@ export class Table extends EventEmitter {
       turnEndsAt: null,
       sideshow: null,
       privateReveals: {},
+      friendly: {}, // target seat -> pending friendly-show request {from, endsAt, timer}
+      friendlyAsked: [], // "from:to" pairs already asked this hand (one ask per pair)
       log: [],
     };
     this.phase = 'playing';
@@ -220,6 +224,7 @@ export class Table extends EventEmitter {
   _pack(seat, why) {
     const h = this.hand;
     h.players[seat].packed = true;
+    if (h.friendly[seat]) this._resolveFriendly(seat, false, 'cancelled'); // only players still in can show
     h.log.push({ seat, action: 'pack', why });
     this._emit({ type: 'pack', seat, why });
   }
@@ -260,6 +265,7 @@ export class Table extends EventEmitter {
     const h = this.hand;
     this._clearTurnTimer();
     if (h.sideshowTimer) this.clock.clearTimeout(h.sideshowTimer);
+    this._clearFriendly(h);
     const ordered = [...winnerSeats].sort((a, b) => ((a - h.dealer - 1 + MAX_SEATS) % MAX_SEATS) - ((b - h.dealer - 1 + MAX_SEATS) % MAX_SEATS));
     const share = Math.floor(h.pot / ordered.length);
     let rem = h.pot - share * ordered.length;
@@ -345,13 +351,16 @@ export class Table extends EventEmitter {
 
   /** What this user may do right now (amounts or null). */
   actionsFor(userId) {
-    const none = { see: false, pack: false, chaal: null, raise: null, sideshow: null, show: null, sideshowReply: false };
+    const none = {
+      see: false, pack: false, chaal: null, raise: null, sideshow: null, show: null, sideshowReply: false, friendly: [], friendlyReply: false,
+    };
     const h = this.hand;
     const seat = this.seatOf(userId);
-    if (this.phase !== 'playing' || seat === null || !h.players[seat] || h.players[seat].packed) return none;
+    if (this.phase !== 'playing' || seat === null || !h.players[seat]) return none;
+    if (h.players[seat].packed) return { ...none, friendly: this._friendlyTargets(seat) };
     const p = h.players[seat];
     const chips = this.seats[seat].chips;
-    const out = { ...none, see: !p.seen };
+    const out = { ...none, see: !p.seen, friendlyReply: !!h.friendly[seat] };
     if (h.sideshow) {
       out.sideshowReply = h.sideshow.to === seat;
       return out;
@@ -491,6 +500,73 @@ export class Table extends EventEmitter {
     this._advanceTurn(from);
   }
 
+  // ---------- friendly show ----------
+  // A packed player asks a player still in the hand to show them their cards. The asked player
+  // accepts or denies (no answer in FRIENDLY_MS = deny). Free, and it never pauses the hand or
+  // touches the turn. Only the asker gets the cards; the table only hears who asked whom.
+
+  /** Seats a packed player may ask right now: still in, not asked by them yet, not busy with another ask. */
+  _friendlyTargets(seat) {
+    const h = this.hand;
+    if (Object.values(h.friendly).some((r) => r.from === seat)) return []; // one open ask at a time
+    return this._active().filter((t) => !h.friendly[t] && !h.friendlyAsked.includes(`${seat}:${t}`));
+  }
+
+  friendlyShow(userId, target) {
+    if (this.phase !== 'playing') fail('No hand in progress');
+    const h = this.hand;
+    const seat = this.seatOf(userId);
+    const p = seat === null ? null : h.players[seat];
+    if (!p) fail('You are not in this hand');
+    if (!p.packed) fail('Only a packed player can ask for a friendly show');
+    if (this.seats[seat].leaving) fail('You are leaving the table');
+    const t = Number(target);
+    if (!Number.isInteger(t) || !h.players[t] || h.players[t].packed) fail('That player is not in the hand');
+    if (h.friendlyAsked.includes(`${seat}:${t}`)) fail('You already asked that player this hand');
+    if (Object.values(h.friendly).some((r) => r.from === seat)) fail('Wait for your first request to be answered');
+    if (h.friendly[t]) fail(`${this.seats[t].name} is answering another request — try again in a moment`);
+    h.friendlyAsked.push(`${seat}:${t}`);
+    const timer = this.clock.setTimeout(() => {
+      if (this.hand === h && h.friendly[t]?.timer === timer) {
+        this._resolveFriendly(t, false, 'timeout');
+        this._changed();
+      }
+    }, this.timing.friendly);
+    h.friendly[t] = { from: seat, endsAt: this.clock.now() + this.timing.friendly, timer };
+    this._emit({ type: 'friendlyRequest', from: seat, to: t });
+    this._changed();
+  }
+
+  friendlyReply(userId, accept) {
+    if (this.phase !== 'playing') fail('No hand in progress');
+    const seat = this.seatOf(userId);
+    if (seat === null || !this.hand.friendly[seat]) fail('No friendly show request for you');
+    this.seats[seat].missed = 0;
+    this._resolveFriendly(seat, !!accept, accept ? 'accepted' : 'denied');
+    this._changed();
+  }
+
+  _resolveFriendly(to, accepted, outcome) {
+    const h = this.hand;
+    const r = h.friendly[to];
+    if (!r) return;
+    this.clock.clearTimeout(r.timer);
+    delete h.friendly[to];
+    if (accepted) (h.privateReveals[h.players[r.from].userId] ??= {})[to] = h.players[to].cards;
+    h.log.push({ seat: r.from, action: 'friendlyShow', to, outcome });
+    this._emit({ type: 'friendlyResult', from: r.from, to, outcome });
+  }
+
+  _cancelFriendlyFrom(seat) {
+    const h = this.hand;
+    for (const [to, r] of Object.entries(h.friendly)) if (r.from === seat) this._resolveFriendly(Number(to), false, 'cancelled');
+  }
+
+  _clearFriendly(h) {
+    for (const r of Object.values(h.friendly)) this.clock.clearTimeout(r.timer);
+    h.friendly = {};
+  }
+
   // ---------- plumbing ----------
 
   _emit(e) { this.emit('event', e); }
@@ -501,6 +577,7 @@ export class Table extends EventEmitter {
     if (this.timer) this.clock.clearTimeout(this.timer);
     this._clearTurnTimer();
     if (this.hand?.sideshowTimer) this.clock.clearTimeout(this.hand.sideshowTimer);
+    if (this.hand) this._clearFriendly(this.hand);
     this.removeAllListeners();
   }
 }
