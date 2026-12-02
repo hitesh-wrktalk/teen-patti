@@ -150,7 +150,8 @@ input { font: inherit; }
 .board .who { display: grid; }
 .board .who b { display: flex; align-items: center; gap: 6px; }
 .board .who small { color: var(--ink-dim); font-size: .85rem; }
-.board .amt { font-variant-numeric: tabular-nums; color: var(--gold-3); font-weight: 700; }
+.board .amt { font-variant-numeric: tabular-nums; color: var(--gold-3); font-weight: 700; text-align: right; }
+.board .amt .pct { display: block; font-size: .8rem; font-weight: 600; color: var(--ink-dim); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: #555; display: inline-block; }
 .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
 .log { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 1rem; }
@@ -167,6 +168,44 @@ input { font: inherit; }
 .sideshow-card .row { justify-content: center; }
 .sideshow-timer { height: 6px; background: rgba(255,255,255,.1); border-radius: 3px; overflow: hidden; }
 .sideshow-timer > div { height: 100%; background: var(--gold); transform-origin: left; }
+
+/* leaderboard filters */
+.board-filters { display: grid; gap: 8px; margin-bottom: 10px; }
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 2px; padding: 3px; border-radius: 10px; background: rgba(255,255,255,.06); }
+.seg button { min-height: 36px; border: 0; border-radius: 8px; background: none; color: var(--ink-dim); font-weight: 600; font-size: .9rem; }
+.seg button.on { background: rgba(232,194,106,.18); color: var(--gold); }
+.board-note { margin: 0; font-size: .8rem; color: var(--ink-dim); }
+.board li { cursor: pointer; }
+.board li:focus-visible { outline: 2px solid var(--gold); }
+.board .amt.up { color: var(--green); }
+.board .amt.down { color: #ff8a80; }
+
+/* player stats */
+.stats-card { width: min(560px, 100%); max-height: 92vh; overflow: auto; }
+.stat-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-top: 6px; }
+.stat-tile { display: grid; gap: 2px; padding: 10px 12px; border-radius: 12px; background: rgba(255,255,255,.05); }
+.stat-tile small { color: var(--ink-dim); font-size: .8rem; }
+.stat-tile b { font-size: 1.3rem; color: var(--gold-3); font-variant-numeric: tabular-nums; }
+.stat-tile span { color: var(--ink-dim); font-size: .8rem; }
+.stats-sub { color: var(--ink-dim); font-size: .8rem; letter-spacing: .12em; text-transform: uppercase; margin: 16px 0 6px; }
+.chips-chart { position: relative; height: 180px; }
+.chips-chart svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.chart-grid { stroke: rgba(255,255,255,.12); stroke-dasharray: 3 4; }
+.chart-label { fill: var(--ink-dim); font-size: 11px; }
+.chart-empty { fill: var(--ink-dim); font-size: 14px; }
+.chart-line { fill: none; stroke: var(--gold); stroke-width: 2; stroke-linejoin: round; }
+.chart-area { fill: rgba(232,194,106,.12); }
+.chart-dot { fill: var(--gold-3); }
+.stats-foot { margin: 8px 0 0; font-size: .85rem; color: var(--ink-dim); }
+
+.session-card { text-align: center; }
+.session-net { font-family: var(--font-display); font-size: 1.6rem; margin: 4px 0 14px; color: var(--gold-3); }
+.session-net.up { color: var(--green); }
+.session-net.down { color: #ff8a80; }
+.session-list { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; margin: 0; text-align: left; }
+.session-list dt { color: var(--ink-dim); }
+.session-list dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; white-space: nowrap; }
+.session-card .row { justify-content: center; }
 
 .admin-card { width: min(760px, 100%); max-height: 92vh; overflow: auto; }
 .admin-head { display: flex; justify-content: space-between; align-items: center; }
@@ -217,6 +256,9 @@ input { font: inherit; }
 
 .fx-layer { position: fixed; inset: 0; pointer-events: none; z-index: 30; }
 .fx-layer > * { position: absolute; left: 0; top: 0; will-change: transform; }
+.float-emoji { font-size: 2.4rem; line-height: 1; filter: drop-shadow(0 4px 6px rgba(0,0,0,.5)); }
+.react-pop { display: flex; gap: 2px; padding: 4px; min-width: 0; }
+.react-pop button { font-size: 1.6rem; padding: 6px 8px; min-width: 44px; min-height: 44px; text-align: center; }
 .confetti { position: fixed; inset: 0; pointer-events: none; z-index: 46; width: 100%; height: 100%; }
 
 @media (prefers-reduced-motion: reduce) {

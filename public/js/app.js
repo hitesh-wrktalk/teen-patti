@@ -2,6 +2,7 @@
 import { cardEl, fmt } from './cards.js';
 import { createTableView } from './table-view.js';
 import { createAdmin } from './admin.js';
+import { createStats } from './stats.js';
 import { toast } from './fx.js';
 import { sfx, unlock, isMuted, setMuted } from './sound.js';
 
@@ -32,6 +33,7 @@ function send(event, payload = {}) {
 
 const table = createTableView({ send, getMe: () => me });
 const admin = createAdmin({ send, getMe: () => me });
+const stats = createStats({ send });
 
 // ---------- login ----------
 let registering = false;
@@ -84,6 +86,7 @@ function connect(token) {
     $('login-view').hidden = true;
     $('game-view').hidden = false;
     table.layout();
+    loadPeriod();
   });
   socket.on('connect_error', (err) => {
     if (err.message === 'unauthorized') {
@@ -113,26 +116,104 @@ function connect(token) {
     if (m.isAdmin && location.pathname === '/admin' && !admin.isOpen()) admin.open();
     renderBoard();
   });
-  socket.on('leaderboard', (lb) => {
-    leaderboard = lb;
+  socket.on('leaderboard', (rows) => {
+    leaderboard = rows;
     renderBoard();
+    refreshPeriod();
     if (admin.isOpen()) admin.refresh();
   });
   socket.on('toast', (t) => { toast(t.text); sfx.chips(); });
 }
 
 // ---------- leaderboard & log ----------
+/** Share of hands played that were won, e.g. "23% wins"; a dash before the first hand. */
+const winPct = (r) => (r.handsPlayed > 0 ? `${Math.round((100 * r.handsWon) / r.handsPlayed)}% wins` : '– wins');
+const rate = (r) => (r.handsPlayed > 0 ? r.handsWon / r.handsPlayed : 0);
+const MIN_HANDS_FOR_RATE = { all: 10, week: 5, today: 3 };
+const lb = { period: store.get('tp-lb-period') || 'all', sort: store.get('tp-lb-sort') || 'chips', rows: null, wait: 0 };
+
+/** Start of today, or of this week (Monday), on this device's clock. */
+function periodStart(period) {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  if (period === 'week') d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return d.getTime();
+}
+
+async function loadPeriod() {
+  if (lb.period === 'all') { lb.rows = null; renderBoard(); return; }
+  const period = lb.period;
+  const r = await send('leaderboard', { since: periodStart(period) });
+  if (r.ok && period === lb.period) { lb.rows = r.leaderboard; renderBoard(); }
+}
+/** Live updates arrive for all time only; a period view re-asks at most twice a second. */
+function refreshPeriod() {
+  if (lb.period === 'all' || lb.wait) return;
+  lb.wait = setTimeout(() => { lb.wait = 0; loadPeriod(); }, 500);
+}
+
+function paintSegs() {
+  for (const [id, v] of [['lb-period', lb.period], ['lb-sort', lb.sort]]) {
+    for (const b of $(id).querySelectorAll('button')) {
+      b.classList.toggle('on', b.dataset.v === v);
+      b.setAttribute('aria-pressed', String(b.dataset.v === v));
+    }
+  }
+}
+$('lb-period').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  lb.period = b.dataset.v;
+  store.set('tp-lb-period', lb.period);
+  paintSegs();
+  lb.rows = null;
+  renderBoard();
+  loadPeriod();
+});
+$('lb-sort').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  lb.sort = b.dataset.v;
+  store.set('tp-lb-sort', lb.sort);
+  paintSegs();
+  renderBoard();
+});
+paintSegs();
+
 function renderBoard() {
   const ol = $('board');
+  const all = lb.period === 'all';
+  const source = all ? leaderboard : lb.rows;
   ol.innerHTML = '';
-  leaderboard.forEach((r, i) => {
+  if (!source) { $('board-note').textContent = 'Loading…'; return; }
+  const min = MIN_HANDS_FOR_RATE[lb.period];
+  const money = (r) => (all ? r.chips : r.net);
+  const rows = [...source];
+  if (lb.sort === 'rate') {
+    // Few hands make a wild rate: players under the minimum go below, by hands played.
+    rows.sort((a, b) => (b.handsPlayed >= min) - (a.handsPlayed >= min) || rate(b) - rate(a) || b.handsPlayed - a.handsPlayed);
+  } else if (lb.sort === 'pot') rows.sort((a, b) => b.biggestPot - a.biggestPot || money(b) - money(a));
+  else rows.sort((a, b) => money(b) - money(a) || a.username.localeCompare(b.username));
+  const label = { today: 'today', week: 'this week' }[lb.period];
+  $('board-note').textContent = [
+    all ? 'Chips = balance now.' : `Chips = won or lost ${label}, side-bets included.`,
+    lb.sort === 'rate' ? `Win rate ranks players with ${min}+ hands first.` : '',
+    !rows.length ? `No hands played ${label ?? 'yet'}.` : '',
+  ].filter(Boolean).join(' ');
+  rows.forEach((r, i) => {
     const li = document.createElement('li');
     if (me && r.id === me.id) li.className = 'me';
+    const amt = all ? fmt(r.chips) : `${r.net > 0 ? '+' : r.net < 0 ? '−' : ''}${fmt(Math.abs(r.net))}`;
+    const cls = all ? '' : r.net > 0 ? ' up' : r.net < 0 ? ' down' : '';
     li.innerHTML = `<div class="rank">${i < 3 ? ['🥇', '🥈', '🥉'][i] : i + 1}</div>
       <div class="who"><b><span class="dot ${r.online ? 'on' : ''}"></span><span class="nm"></span></b>
       <small>${r.handsWon} won · ${r.handsPlayed} played · best pot ${fmt(r.biggestPot)}</small></div>
-      <div class="amt">${fmt(r.chips)}</div>`;
+      <div class="amt${cls}">${amt}<small class="pct">${winPct(r)}</small></div>`;
     li.querySelector('.nm').textContent = r.username;
+    li.tabIndex = 0;
+    li.title = `${r.username}'s stats`;
+    li.addEventListener('click', () => stats.open(r.id));
+    li.addEventListener('keydown', (e) => { if (e.key === 'Enter') stats.open(r.id); });
     ol.appendChild(li);
   });
 }
@@ -146,6 +227,16 @@ function addLog(e) {
     html = `${who} won <b>${fmt(e.pot)}</b>${e.handName ? ` with ${esc(e.handName)}` : ' (everyone else packed)'}`;
   } else if (e.type === 'sideshowResult' && e.outcome === 'accepted') {
     html = `Side-show ${esc(name(e.from))} vs ${esc(name(e.to))}: <b>${esc(name(e.loser))}</b> packed`;
+  } else if (e.type === 'friendlyResult' && e.outcome === 'accepted') {
+    html = `Friendly show: <b>${esc(name(e.to))}</b> showed ${esc(name(e.from))} their cards`;
+  } else if (e.type === 'sideBetResult') {
+    const won = e.bets.filter((b) => b.net > 0).map((b) => `${esc(b.name)} +${fmt(b.net)}`);
+    html = e.refunded
+      ? `Side pool ${fmt(e.pool)}: nobody backed the winner, all bets returned`
+      : `Side pool <b>${fmt(e.pool)}</b>: ${won.length ? won.join(', ') : 'no winners'}`;
+  } else if (e.type === 'sessionEnd') {
+    const n = e.net >= 0 ? `${fmt(e.net)} up` : `${fmt(-e.net)} down`;
+    html = `<b>${esc(e.name)}</b> left the table ${n} after ${e.hands} hand${e.hands === 1 ? '' : 's'}`;
   } else if (e.type === 'handStart') {
     html = `Hand #${e.number} — boot ${fmt(e.boot)}`;
   }
@@ -159,6 +250,8 @@ function addLog(e) {
 function updateMenu() {
   const seat = view?.me.seat;
   const s = seat != null ? view.seats[seat] : null;
+  $('react-menu').hidden = !s; // reactions float over your own seat
+  if (!s) $('react-pop').hidden = true;
   $('m-stand').hidden = !s;
   $('m-sitout').hidden = !s;
   if (s) $('m-sitout').textContent = s.sittingOut ? "I'm back — deal me in" : 'Sit out next hands';
@@ -179,6 +272,16 @@ const paintSound = () => { soundBtn.textContent = isMuted() ? '🔇' : '🔊'; }
 paintSound();
 soundBtn.addEventListener('click', () => { setMuted(!isMuted()); paintSound(); unlock(); sfx.chip(); });
 
+const reactPop = $('react-pop');
+$('btn-react').addEventListener('click', (e) => { e.stopPropagation(); reactPop.hidden = !reactPop.hidden; });
+reactPop.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-emoji]');
+  if (!b) return;
+  e.stopPropagation();
+  send('react', { emoji: b.dataset.emoji });
+});
+document.addEventListener('click', () => { reactPop.hidden = true; });
+
 const menuPop = $('menu-pop');
 $('btn-menu').addEventListener('click', (e) => { e.stopPropagation(); menuPop.hidden = !menuPop.hidden; });
 document.addEventListener('click', () => { menuPop.hidden = true; });
@@ -187,6 +290,7 @@ $('m-sitout').addEventListener('click', () => {
   send('sitOut', { value: !s?.sittingOut });
 });
 $('m-stand').addEventListener('click', () => send('stand'));
+$('m-stats').addEventListener('click', () => { if (me) stats.open(me.id); });
 $('m-logout').addEventListener('click', async () => {
   const token = store.get('tp-token');
   store.del('tp-token');

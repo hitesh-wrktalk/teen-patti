@@ -6,6 +6,7 @@ export const MAX_SEATS = 10;
 export const COUNTDOWN_MS = 5000;
 export const RESULT_MS = 6000;
 export const SIDESHOW_MS = 15000;
+export const FRIENDLY_MS = 15000;
 const MISSES_TO_SIT_OUT = 2;
 
 export const realClock = {
@@ -24,7 +25,7 @@ const fail = (msg) => { throw new GameError(msg); };
 export class Table extends EventEmitter {
   constructor({ settings, clock = realClock, deckFn = () => shuffle(createDeck()), handNumber = 0, timing = {} }) {
     super();
-    this.timing = { countdown: COUNTDOWN_MS, result: RESULT_MS, sideshow: SIDESHOW_MS, ...timing };
+    this.timing = { countdown: COUNTDOWN_MS, result: RESULT_MS, sideshow: SIDESHOW_MS, friendly: FRIENDLY_MS, ...timing };
     this.settings = { ...settings };
     this.clock = clock;
     this.deckFn = deckFn;
@@ -49,11 +50,18 @@ export class Table extends EventEmitter {
 
   sit(userId, name, chips, seatIndex) {
     if (this.seatOf(userId) !== null) fail('You are already seated');
+    // A side-bet is settled from the bettor's saved balance when the hand ends; sitting before then would
+    // put that balance on the table.
+    if (this.phase === 'playing' && this.hand.sideBets[userId]) fail('You have a side-bet on this hand — sit down once it ends');
     let idx = seatIndex;
     if (idx === undefined || idx === null) idx = this.seats.findIndex((s) => s === null);
     if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_SEATS) fail('No free seat');
     if (this.seats[idx]) fail('That seat is taken');
-    this.seats[idx] = { userId, name, chips, sittingOut: false, connected: true, missed: 0, leaving: false };
+    this.seats[idx] = {
+      userId, name, chips, sittingOut: false, connected: true, missed: 0, leaving: false,
+      // From sitting down to leaving: the "leave with profit" summary.
+      session: { startChips: chips, startedAt: this.clock.now(), topUps: 0, hands: 0, wins: 0 },
+    };
     this._maybeCountdown();
     this._changed();
     return idx;
@@ -65,10 +73,12 @@ export class Table extends EventEmitter {
     const p = this.hand?.players[idx];
     if (this.phase === 'playing' && p) {
       this.seats[idx].leaving = true;
+      this._cancelFriendlyFrom(idx);
       if (!p.packed) this._forcePack(idx, 'left');
       this._changed();
       return;
     }
+    this._endSession(idx);
     this.seats[idx] = null;
     this._changed();
   }
@@ -99,6 +109,7 @@ export class Table extends EventEmitter {
     const idx = this.seatOf(userId);
     if (idx === null) return false;
     this.seats[idx].chips += amount;
+    this.seats[idx].session.topUps += amount; // admin top-ups count as rebuys, not winnings
     this._maybeCountdown();
     this._changed();
     return true;
@@ -176,6 +187,11 @@ export class Table extends EventEmitter {
       turnEndsAt: null,
       sideshow: null,
       privateReveals: {},
+      friendly: {}, // target seat -> pending friendly-show request {from, endsAt, timer}
+      friendlyAsked: [], // "from:to" pairs already asked this hand (one ask per pair)
+      sideBets: {}, // spectator userId -> {userId, name, seat, amount}
+      betsOpen: true, // side-bets: open until everyone has acted once or someone packs
+      acted: [], // seats that have made a betting move this hand
       log: [],
     };
     this.phase = 'playing';
@@ -220,6 +236,8 @@ export class Table extends EventEmitter {
   _pack(seat, why) {
     const h = this.hand;
     h.players[seat].packed = true;
+    if (h.friendly[seat]) this._resolveFriendly(seat, false, 'cancelled'); // only players still in can show
+    this._closeSideBets();
     h.log.push({ seat, action: 'pack', why });
     this._emit({ type: 'pack', seat, why });
   }
@@ -260,6 +278,8 @@ export class Table extends EventEmitter {
     const h = this.hand;
     this._clearTurnTimer();
     if (h.sideshowTimer) this.clock.clearTimeout(h.sideshowTimer);
+    this._clearFriendly(h);
+    h.betsOpen = false;
     const ordered = [...winnerSeats].sort((a, b) => ((a - h.dealer - 1 + MAX_SEATS) % MAX_SEATS) - ((b - h.dealer - 1 + MAX_SEATS) % MAX_SEATS));
     const share = Math.floor(h.pot / ordered.length);
     let rem = h.pot - share * ordered.length;
@@ -276,18 +296,28 @@ export class Table extends EventEmitter {
       const p = h.players[i];
       deltas[p.userId] = (won[i] ?? 0) - p.contributed;
       stats[p.userId] = { won: i in won };
+      const s = this.seats[i];
+      if (s && s.userId === p.userId) {
+        s.session.hands += 1;
+        if (i in won) s.session.wins += 1;
+      }
     }
-    this.lastResult = { handNumber: h.number, reason, handName, winners, reveals, pot: h.pot };
+    const side = this._settleSideBets(winners.map((w) => w.seat));
+    this.lastResult = { handNumber: h.number, reason, handName, winners, reveals, pot: h.pot, sideBets: side.summary };
     this.phase = 'result';
     this.resultEndsAt = this.clock.now() + this.timing.result;
     this._emit({ type: 'win', winners, reason, handName, reveals, pot: h.pot });
+    if (side.summary) this._emit({ type: 'sideBetResult', ...side.summary });
     this.emit('handEnd', {
       handNumber: h.number,
       deltas,
       stats,
       pot: h.pot,
       winnerIds: winners.map((w) => w.userId),
-      summary: { reason, handName, log: h.log, winners: winners.map(({ userId, amount }) => ({ userId, amount })) },
+      sideDeltas: side.deltas,
+      summary: {
+        reason, handName, log: h.log, winners: winners.map(({ userId, amount }) => ({ userId, amount })), sideBets: side.summary,
+      },
     });
     this.timer = this.clock.setTimeout(() => this._afterResult(), this.timing.result);
   }
@@ -298,7 +328,7 @@ export class Table extends EventEmitter {
     for (let i = 0; i < MAX_SEATS; i++) {
       const s = this.seats[i];
       if (!s) continue;
-      if (s.leaving) { this.seats[i] = null; continue; }
+      if (s.leaving) { this._endSession(i); this.seats[i] = null; continue; }
       if (s.missed >= MISSES_TO_SIT_OUT) { s.sittingOut = true; s.missed = 0; }
     }
     this.hand = null;
@@ -345,13 +375,16 @@ export class Table extends EventEmitter {
 
   /** What this user may do right now (amounts or null). */
   actionsFor(userId) {
-    const none = { see: false, pack: false, chaal: null, raise: null, sideshow: null, show: null, sideshowReply: false };
+    const none = {
+      see: false, pack: false, chaal: null, raise: null, sideshow: null, show: null, sideshowReply: false, friendly: [], friendlyReply: false,
+    };
     const h = this.hand;
     const seat = this.seatOf(userId);
-    if (this.phase !== 'playing' || seat === null || !h.players[seat] || h.players[seat].packed) return none;
+    if (this.phase !== 'playing' || seat === null || !h.players[seat]) return none;
+    if (h.players[seat].packed) return { ...none, friendly: this._friendlyTargets(seat) };
     const p = h.players[seat];
     const chips = this.seats[seat].chips;
-    const out = { ...none, see: !p.seen };
+    const out = { ...none, see: !p.seen, friendlyReply: !!h.friendly[seat] };
     if (h.sideshow) {
       out.sideshowReply = h.sideshow.to === seat;
       return out;
@@ -436,6 +469,7 @@ export class Table extends EventEmitter {
         if (chips < chaal) fail('Not enough chips');
         this._bet(seat, chaal, 'sideshow');
         this.seats[seat].missed = 0;
+        this._noteActed(seat);
         if (this._checkPotLimit()) { // the bet itself hit the pot limit: showdown instead of a side-show
           this._changed();
           return;
@@ -459,6 +493,7 @@ export class Table extends EventEmitter {
     }
 
     this.seats[seat].missed = 0;
+    if (type !== 'pack') this._noteActed(seat);
     if (this._checkLastStanding() || this._checkPotLimit()) {
       this._changed();
       return;
@@ -491,6 +526,158 @@ export class Table extends EventEmitter {
     this._advanceTurn(from);
   }
 
+  /** Tell the table how a player's time at the table went, as they leave the seat. */
+  _endSession(idx) {
+    const s = this.seats[idx];
+    const { startChips, startedAt, topUps, hands, wins } = s.session;
+    this._emit({
+      type: 'sessionEnd',
+      userId: s.userId,
+      name: s.name,
+      startChips,
+      topUps,
+      endChips: s.chips,
+      net: s.chips - startChips - topUps,
+      hands,
+      wins,
+      minutes: Math.round((this.clock.now() - startedAt) / 60000),
+    });
+  }
+
+  // ---------- spectator side-bets ----------
+  // People watching (not seated) back one player in the hand. All side-bets on a hand form one pool;
+  // those who backed the winner share it in proportion to their bets, so chips are never created.
+  // Nobody backed the winner: every bet is returned. Bets are open in the first round only: until
+  // every player has made a move or someone packs, so later bets can't follow the play.
+
+  placeSideBet(userId, name, balance, target, amount) {
+    if (this.phase !== 'playing') fail('No hand in progress');
+    const h = this.hand;
+    if (this.seatOf(userId) !== null) fail('Only people watching can place side-bets');
+    if (!h.betsOpen) fail('Side-bets are closed for this hand');
+    if (h.sideBets[userId]) fail('You already have a side-bet on this hand');
+    const t = Number(target);
+    if (!Number.isInteger(t) || !h.players[t] || h.players[t].packed) fail('That player is not in the hand');
+    const n = Number(amount);
+    if (!Number.isInteger(n) || n < h.boot) fail(`A side-bet is at least ${h.boot}`);
+    if (n > balance) fail('Not enough chips');
+    h.sideBets[userId] = { userId, name, seat: t, amount: n };
+    this._emit({ type: 'sideBet', name, seat: t, amount: n, pool: this._sidePool() });
+    this._changed();
+  }
+
+  _sidePool() {
+    return Object.values(this.hand.sideBets).reduce((a, b) => a + b.amount, 0);
+  }
+
+  _noteActed(seat) {
+    const h = this.hand;
+    if (!h.acted.includes(seat)) h.acted.push(seat);
+    if (h.acted.length >= h.order.length) this._closeSideBets();
+  }
+
+  _closeSideBets() {
+    const h = this.hand;
+    if (!h.betsOpen) return;
+    h.betsOpen = false;
+    this._emit({ type: 'sideBetsClosed', pool: this._sidePool() });
+  }
+
+  /** Share the side pool among the bets on the winners. Returns per-user deltas (summing to 0) and a summary. */
+  _settleSideBets(winnerSeats) {
+    const bets = Object.values(this.hand.sideBets);
+    if (!bets.length) return { deltas: {}, summary: null };
+    const pool = bets.reduce((a, b) => a + b.amount, 0);
+    const winning = bets.filter((b) => winnerSeats.includes(b.seat));
+    const backed = winning.reduce((a, b) => a + b.amount, 0);
+    const payout = new Map();
+    if (!backed) {
+      for (const b of bets) payout.set(b, b.amount); // nobody backed the winner: all bets returned
+    } else {
+      let left = pool;
+      for (const b of winning) {
+        const share = Math.floor((pool * b.amount) / backed);
+        payout.set(b, share);
+        left -= share;
+      }
+      for (let k = 0; left > 0; k = (k + 1) % winning.length, left -= 1) payout.set(winning[k], payout.get(winning[k]) + 1);
+    }
+    const deltas = {};
+    const results = bets.map((b) => {
+      const got = payout.get(b) ?? 0;
+      deltas[b.userId] = got - b.amount;
+      return { userId: b.userId, name: b.name, seat: b.seat, amount: b.amount, payout: got, net: got - b.amount };
+    });
+    return { deltas, summary: { pool, refunded: !backed, bets: results } };
+  }
+
+  // ---------- friendly show ----------
+  // A packed player asks a player still in the hand to show them their cards. The asked player
+  // accepts or denies (no answer in FRIENDLY_MS = deny). Free, and it never pauses the hand or
+  // touches the turn. Only the asker gets the cards; the table only hears who asked whom.
+
+  /** Seats a packed player may ask right now: still in, not asked by them yet, not busy with another ask. */
+  _friendlyTargets(seat) {
+    const h = this.hand;
+    if (Object.values(h.friendly).some((r) => r.from === seat)) return []; // one open ask at a time
+    return this._active().filter((t) => !h.friendly[t] && !h.friendlyAsked.includes(`${seat}:${t}`));
+  }
+
+  friendlyShow(userId, target) {
+    if (this.phase !== 'playing') fail('No hand in progress');
+    const h = this.hand;
+    const seat = this.seatOf(userId);
+    const p = seat === null ? null : h.players[seat];
+    if (!p) fail('You are not in this hand');
+    if (!p.packed) fail('Only a packed player can ask for a friendly show');
+    if (this.seats[seat].leaving) fail('You are leaving the table');
+    const t = Number(target);
+    if (!Number.isInteger(t) || !h.players[t] || h.players[t].packed) fail('That player is not in the hand');
+    if (h.friendlyAsked.includes(`${seat}:${t}`)) fail('You already asked that player this hand');
+    if (Object.values(h.friendly).some((r) => r.from === seat)) fail('Wait for your first request to be answered');
+    if (h.friendly[t]) fail(`${this.seats[t].name} is answering another request — try again in a moment`);
+    h.friendlyAsked.push(`${seat}:${t}`);
+    const timer = this.clock.setTimeout(() => {
+      if (this.hand === h && h.friendly[t]?.timer === timer) {
+        this._resolveFriendly(t, false, 'timeout');
+        this._changed();
+      }
+    }, this.timing.friendly);
+    h.friendly[t] = { from: seat, endsAt: this.clock.now() + this.timing.friendly, timer };
+    this._emit({ type: 'friendlyRequest', from: seat, to: t });
+    this._changed();
+  }
+
+  friendlyReply(userId, accept) {
+    if (this.phase !== 'playing') fail('No hand in progress');
+    const seat = this.seatOf(userId);
+    if (seat === null || !this.hand.friendly[seat]) fail('No friendly show request for you');
+    this.seats[seat].missed = 0;
+    this._resolveFriendly(seat, !!accept, accept ? 'accepted' : 'denied');
+    this._changed();
+  }
+
+  _resolveFriendly(to, accepted, outcome) {
+    const h = this.hand;
+    const r = h.friendly[to];
+    if (!r) return;
+    this.clock.clearTimeout(r.timer);
+    delete h.friendly[to];
+    if (accepted) (h.privateReveals[h.players[r.from].userId] ??= {})[to] = h.players[to].cards;
+    h.log.push({ seat: r.from, action: 'friendlyShow', to, outcome });
+    this._emit({ type: 'friendlyResult', from: r.from, to, outcome });
+  }
+
+  _cancelFriendlyFrom(seat) {
+    const h = this.hand;
+    for (const [to, r] of Object.entries(h.friendly)) if (r.from === seat) this._resolveFriendly(Number(to), false, 'cancelled');
+  }
+
+  _clearFriendly(h) {
+    for (const r of Object.values(h.friendly)) this.clock.clearTimeout(r.timer);
+    h.friendly = {};
+  }
+
   // ---------- plumbing ----------
 
   _emit(e) { this.emit('event', e); }
@@ -501,6 +688,7 @@ export class Table extends EventEmitter {
     if (this.timer) this.clock.clearTimeout(this.timer);
     this._clearTurnTimer();
     if (this.hand?.sideshowTimer) this.clock.clearTimeout(this.hand.sideshowTimer);
+    if (this.hand) this._clearFriendly(this.hand);
     this.removeAllListeners();
   }
 }

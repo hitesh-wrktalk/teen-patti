@@ -1,5 +1,7 @@
 export const CATEGORY = { HIGH: 0, PAIR: 1, COLOR: 2, SEQ: 3, PURE_SEQ: 4, TRAIL: 5 };
 const NAMES = ['High Card', 'Pair', 'Color', 'Sequence', 'Pure Sequence', 'Trail'];
+/** Hand names, weakest first. */
+export const HAND_NAMES = NAMES;
 
 /** Sequence strength: A-K-Q highest (16), A-2-3 second (15), else top card. null if not a sequence. */
 function sequenceKey(desc) {

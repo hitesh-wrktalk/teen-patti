@@ -1,6 +1,6 @@
 import { cardEl, setCard, chipEl, fmt } from './cards.js';
 import { evaluate } from './evaluate.js';
-import { flyCardBack, flyChips, confetti, banner, speed, toast } from './fx.js';
+import { flyCardBack, flyChips, confetti, banner, speed, toast, floatEmoji } from './fx.js';
 import { sfx } from './sound.js';
 
 const SEATS = 10;
@@ -30,6 +30,7 @@ export function createTableView({ send, getMe = () => null }) {
   let ringKey = '';
   let ssKey = '';
   let lastTick = 0;
+  let betPick = 0; // side-bet amount picked by a spectator (index into the presets)
   const myCardEls = [0, 1, 2].map(() => cardEl('lg'));
   myCardEls.forEach((c) => myCardsEl.appendChild(c));
 
@@ -346,8 +347,9 @@ export function createTableView({ send, getMe = () => null }) {
         pile.appendChild(stack);
       }
     }
+    const side = v.sideBets?.pool ? ` · side pool ${fmt(v.sideBets.pool)}` : '';
     $('stake').textContent = v.phase === 'playing'
-      ? `Chaal · blind ${fmt(v.stake)} · seen ${fmt(v.stake * 2)}`
+      ? `Chaal · blind ${fmt(v.stake)} · seen ${fmt(v.stake * 2)}${side}`
       : `Boot ${fmt(v.settings.boot)}`;
   }
 
@@ -382,6 +384,7 @@ export function createTableView({ send, getMe = () => null }) {
     const me = v.me;
     const a = me.actions;
     if (me.seat === null) {
+      renderSideBets(v);
       actionBar.appendChild(msg('Tap an empty SIT spot to join the table'));
       return;
     }
@@ -397,11 +400,23 @@ export function createTableView({ send, getMe = () => null }) {
         : v.phase === 'playing' ? 'You will be dealt in next hand' : 'Get ready…'));
       return;
     }
+    const row = (cls) => { const d = document.createElement('div'); d.className = `act-row ${cls}`; return d; };
     if (me.packed) {
-      actionBar.appendChild(msg('You packed — next hand soon'));
+      const targets = v.phase === 'playing' ? (a.friendly ?? []) : [];
+      if (v.phase === 'playing' && me.friendlyWaiting) {
+        actionBar.appendChild(msg(`Waiting for ${me.friendlyWaiting.toName} to answer your friendly show…`));
+      } else if (targets.length) {
+        actionBar.appendChild(msg('You packed. Friendly show: ask a player to show you their cards'));
+        const asks = row('act-sec friendly-asks');
+        for (const t of targets) asks.appendChild(btn(nameOf(t), 'show me', 'btn-purple', () => send('friendlyShow', { seat: t })));
+        actionBar.appendChild(asks);
+      } else {
+        actionBar.appendChild(msg('You packed — next hand soon'));
+      }
       return;
     }
     if (v.phase !== 'playing') return;
+    if (me.friendlyPrompt) actionBar.appendChild(friendlyPrompt(me.friendlyPrompt));
     const myTurn = v.turnSeat === me.seat && !v.sideshow;
     if (myTurn) {
       const flag = document.createElement('div');
@@ -409,7 +424,6 @@ export function createTableView({ send, getMe = () => null }) {
       flag.textContent = 'YOUR TURN';
       actionBar.appendChild(flag);
     }
-    const row = (cls) => { const d = document.createElement('div'); d.className = `act-row ${cls}`; return d; };
     const sec = row('act-sec');
     const pri = row('act-pri');
     if (a.see) sec.appendChild(btn('See', 'cards', 'btn-ghost', () => send('act', { type: 'see' })));
@@ -429,6 +443,95 @@ export function createTableView({ send, getMe = () => null }) {
     if (sec.childElementCount) actionBar.appendChild(sec);
     actionBar.appendChild(pri);
   }
+
+  /** People watching: back a player in the first round, then see where their bet stands. */
+  function renderSideBets(v) {
+    const sb = v.sideBets;
+    if (v.phase !== 'playing' || !sb) return;
+    const mine = v.me.sideBet;
+    if (mine) {
+      actionBar.appendChild(msg(`You backed ${nameOf(mine.seat)} with ${fmt(mine.amount)} · side pool ${fmt(sb.pool)}`));
+      return;
+    }
+    if (!sb.open) {
+      if (sb.pool) actionBar.appendChild(msg(`Side-bets closed · pool ${fmt(sb.pool)}`));
+      return;
+    }
+    const balance = getMe()?.chips ?? 0;
+    const presets = [1, 5, 10, 50].map((x) => x * sb.min).filter((x) => x <= balance);
+    if (!presets.length) {
+      actionBar.appendChild(msg(`Side-bets are open, but you need ${fmt(sb.min)} chips to join`));
+      return;
+    }
+    betPick = Math.min(betPick, presets.length - 1);
+    const box = document.createElement('div');
+    box.className = 'side-bet';
+    const head = document.createElement('div');
+    head.className = 'side-bet-head';
+    head.textContent = `Side-bet: back who wins this hand${sb.pool ? ` · pool ${fmt(sb.pool)}` : ''}`;
+    const amounts = document.createElement('div');
+    amounts.className = 'side-bet-amounts';
+    presets.forEach((x, k) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `pill${k === betPick ? ' on' : ''}`;
+      b.textContent = fmt(x);
+      b.setAttribute('aria-pressed', String(k === betPick));
+      b.addEventListener('click', () => { betPick = k; render(view); });
+      amounts.appendChild(b);
+    });
+    const who = document.createElement('div');
+    who.className = 'side-bet-who';
+    for (let i = 0; i < SEATS; i++) {
+      const s = v.seats[i];
+      if (!s?.inHand || s.packed) continue;
+      who.appendChild(btn(s.name, `back · ${fmt(presets[betPick])}`, 'btn-blue', () => send('sideBet', { seat: i, amount: presets[betPick] })));
+    }
+    box.append(head, amounts, who);
+    actionBar.appendChild(box);
+  }
+
+  /** "X asks to see your cards" with Deny / Show. Doesn't block the action buttons below it. */
+  function friendlyPrompt(p) {
+    const box = document.createElement('div');
+    box.className = 'friendly-prompt';
+    const text = document.createElement('span');
+    text.textContent = `${p.fromName} (packed) asks to see your cards. Only they will see them.`;
+    box.append(
+      text,
+      btn('Deny', '', 'btn-ghost', () => send('friendlyReply', { accept: false })),
+      btn('Show', 'to them', 'btn-gold', () => send('friendlyReply', { accept: true })),
+    );
+    return box;
+  }
+
+  /** The card you get when you leave your seat: how the time at the table went. */
+  function showSession(e) {
+    const signed = (n) => `${n > 0 ? '+' : n < 0 ? '−' : ''}${fmt(Math.abs(n))}`;
+    const net = $('session-net');
+    net.textContent = e.net > 0 ? `You left ${fmt(e.net)} up` : e.net < 0 ? `You left ${fmt(-e.net)} down` : 'You left even';
+    net.className = `session-net ${e.net > 0 ? 'up' : e.net < 0 ? 'down' : ''}`;
+    const rows = [
+      ['Chips when you sat down', fmt(e.startChips)],
+      ['Rebuys (admin top-ups)', e.topUps ? `+${fmt(e.topUps)}` : 'none'],
+      ['Chips when you left', fmt(e.endChips)],
+      ['Won or lost at the table', signed(e.net)],
+      ['Hands played', `${e.hands}`],
+      ['Hands won', e.hands ? `${e.wins} (${Math.round((100 * e.wins) / e.hands)}%)` : '0'],
+      ['Time at the table', e.minutes < 1 ? 'under a minute' : `${e.minutes} min`],
+    ];
+    const list = $('session-list');
+    list.innerHTML = '';
+    for (const [k, val] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = val;
+      list.append(dt, dd);
+    }
+    $('session-modal').hidden = false;
+  }
+  $('session-close').addEventListener('click', () => { $('session-modal').hidden = true; });
 
   function renderSideshow(v) {
     const p = v.me.sideshowPrompt;
@@ -521,6 +624,39 @@ export function createTableView({ send, getMe = () => null }) {
       case 'sideshowResult':
         if (e.outcome === 'accepted') toast(`Side-show: ${nameOf(e.loser)} lost and packed`);
         else if (e.outcome === 'denied' || e.outcome === 'timeout') toast(`${nameOf(e.to)} denied the side-show`);
+        break;
+      case 'sessionEnd':
+        if (e.userId === getMe()?.id) showSession(e);
+        else toast(`${e.name} left the table ${e.net >= 0 ? `${fmt(e.net)} up` : `${fmt(-e.net)} down`}`);
+        break;
+      case 'sideBet':
+        toast(`${e.name} backed ${nameOf(e.seat)} with ${fmt(e.amount)} · side pool ${fmt(e.pool)}`);
+        break;
+      case 'sideBetResult': {
+        const mine = e.bets.find((b) => b.userId === getMe()?.id);
+        if (!mine) break;
+        setTimeout(() => {
+          if (e.refunded) toast(`Nobody backed the winner: your ${fmt(mine.amount)} side-bet is returned`);
+          else if (mine.net > 0) { toast(`Your side-bet won ${fmt(mine.net)}!`); sfx.win(); }
+          else toast(`Your side-bet on ${nameOf(mine.seat)} lost ${fmt(mine.amount)}`, 'err');
+        }, speed(1200));
+        break;
+      }
+      case 'reaction':
+        floatEmoji(avatarOf(e.seat), e.emoji);
+        break;
+      case 'friendlyRequest':
+        if (e.to === view.me.seat) sfx.alert();
+        else if (e.from !== view.me.seat) toast(`${nameOf(e.from)} asked ${nameOf(e.to)} for a friendly show`);
+        break;
+      case 'friendlyResult':
+        if (e.outcome === 'cancelled') break;
+        if (e.from === view.me.seat) {
+          toast(e.outcome === 'accepted' ? `${nameOf(e.to)} showed you their cards` : `${nameOf(e.to)} declined your friendly show`, e.outcome === 'accepted' ? '' : 'err');
+          if (e.outcome === 'accepted') sfx.flip();
+        } else if (e.to !== view.me.seat) {
+          toast(e.outcome === 'accepted' ? `${nameOf(e.to)} showed ${nameOf(e.from)} their cards` : `${nameOf(e.to)} declined ${nameOf(e.from)}'s friendly show`);
+        }
         break;
       case 'show':
         sfx.alert();

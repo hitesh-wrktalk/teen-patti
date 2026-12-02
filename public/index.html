@@ -36,6 +36,15 @@
       <div class="hand-no" id="hand-no"></div>
       <div class="topbar-right">
         <div class="my-balance" id="my-balance" title="Your chips"><span class="chip chip-sm"></span><b>0</b></div>
+        <div class="menu" id="react-menu" hidden>
+          <button class="icon-btn" id="btn-react" title="React" aria-label="Send a reaction">😀</button>
+          <div class="menu-pop react-pop" id="react-pop" hidden>
+            <button data-emoji="👍" aria-label="Thumbs up">👍</button>
+            <button data-emoji="😂" aria-label="Laughing">😂</button>
+            <button data-emoji="😱" aria-label="Shocked">😱</button>
+            <button data-emoji="🔥" aria-label="Fire">🔥</button>
+          </div>
+        </div>
         <button class="icon-btn" id="btn-sound" title="Sound on/off" aria-label="Toggle sound">🔊</button>
         <button class="icon-btn" id="btn-board" title="Leaderboard" aria-label="Leaderboard">🏆</button>
         <button class="icon-btn" id="btn-admin" title="Admin panel" aria-label="Admin panel" hidden>⚙️</button>
@@ -43,6 +52,7 @@
           <button class="icon-btn" id="btn-menu" aria-label="Menu">☰</button>
           <div class="menu-pop" id="menu-pop" hidden>
             <div class="menu-who" id="menu-who"></div>
+            <button id="m-stats">My stats</button>
             <button id="m-sitout">Sit out next hands</button>
             <button id="m-stand">Leave seat</button>
             <button id="m-logout">Log out</button>
@@ -90,7 +100,18 @@
         </div>
         <button class="icon-btn" id="drawer-close" aria-label="Close">✕</button>
       </div>
-      <div class="tab-body" id="tab-board"><ol class="board" id="board"></ol></div>
+      <div class="tab-body" id="tab-board">
+        <div class="board-filters">
+          <div class="seg" id="lb-period" role="group" aria-label="Period">
+            <button data-v="today">Today</button><button data-v="week">This week</button><button data-v="all">All time</button>
+          </div>
+          <div class="seg" id="lb-sort" role="group" aria-label="Sort by">
+            <button data-v="chips">Chips</button><button data-v="rate">Win rate</button><button data-v="pot">Best pot</button>
+          </div>
+          <p class="board-note" id="board-note"></p>
+        </div>
+        <ol class="board" id="board"></ol>
+      </div>
       <div class="tab-body" id="tab-log" hidden><ul class="log" id="log"></ul></div>
     </aside>
   </section>
@@ -105,6 +126,28 @@
         <button class="btn btn-ghost" id="ss-deny">Deny</button>
         <button class="btn btn-gold" id="ss-accept">Accept</button>
       </div>
+    </div>
+  </div>
+
+  <div class="modal" id="stats-modal" hidden>
+    <div class="modal-card stats-card">
+      <div class="admin-head">
+        <h2 id="stats-name">Stats</h2>
+        <button class="icon-btn" id="stats-close" aria-label="Close">✕</button>
+      </div>
+      <div class="stat-tiles" id="stat-tiles"></div>
+      <h3 class="stats-sub">Chips over time</h3>
+      <div class="chips-chart" id="chips-chart"><svg id="chips-svg" role="img" aria-label="Chips over time"></svg></div>
+      <p class="stats-foot" id="stats-foot"></p>
+    </div>
+  </div>
+
+  <div class="modal" id="session-modal" hidden>
+    <div class="modal-card session-card">
+      <h2>Your session</h2>
+      <p class="session-net" id="session-net"></p>
+      <dl class="session-list" id="session-list"></dl>
+      <div class="row"><button class="btn btn-gold" id="session-close">Close</button></div>
     </div>
   </div>
 
